@@ -1,5 +1,6 @@
 import { spawnSync } from 'child_process';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -8,11 +9,13 @@ const IS_MAC = process.platform === 'darwin';
 const WIN_PROC = 'AppleTV';
 const MAC_APP = 'TV';
 
+const LOCAL_CLICLICK = path.join(__dirname, 'cliclick');
+const CLICLICK = fs.existsSync(LOCAL_CLICLICK) ? LOCAL_CLICLICK : 'cliclick';
+
 function run(cmd, args) {
   const r = spawnSync(cmd, args, { encoding: 'utf8' });
-  if (r.status !== 0) {
-    throw new Error(`${cmd} fail: ${(r.stderr || r.stdout || '').trim()}`);
-  }
+  if (r.error) throw new Error(`${cmd} could not start: ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`${cmd} fail: ${(r.stderr || r.stdout || '').trim()}`);
   return (r.stdout || '').trim();
 }
 
@@ -40,10 +43,9 @@ function macRect() {
   throw lastErr;
 }
 
-// Scroll with arrow keys: 1 "click" = 1 key press
 function keyScroll(r, clicks, dir) {
-  run('cliclick', [`m:${r.x + Math.round(r.w / 2)},${r.y + Math.round(r.h / 2)}`]);
-  const code = dir < 0 ? 125 : 126; // 125 = down, 126 = up
+  run(CLICLICK, [`m:${r.x + Math.round(r.w / 2)},${r.y + Math.round(r.h / 2)}`]);
+  const code = dir < 0 ? 125 : 126;
   run('osascript', ['-e', `
     tell application "System Events"
       repeat ${clicks} times
@@ -55,7 +57,7 @@ function keyScroll(r, clicks, dir) {
 
 function macPs(action, o) {
   if (action === 'cursor') {
-    const out = run('cliclick', ['p']);
+    const out = run(CLICLICK, ['p']);
     const m = out.match(/(-?\d+)\s*,\s*(-?\d+)/);
     if (!m) throw new Error('Could not read cursor position: ' + out);
     return `${m[1]},${m[2]}`;
@@ -72,12 +74,21 @@ function macPs(action, o) {
     case 'scrollup':
       keyScroll(r, Number(o.Amount), 1); return '';
     case 'click':
-      run('cliclick', [`c:${o.X},${o.Y}`]); return '';
+      run(CLICLICK, [`c:${o.X},${o.Y}`]); return '';
+    case 'hoverclick': {
+      const x = Number(o.X), y = Number(o.Y);
+      run(CLICLICK, [`m:${x},${y}`, 'w:500', `m:${x + 3},${y + 2}`, 'w:300', `c:${x + 3},${y + 2}`]);
+      return '';
+    }
+    case 'key':
+      run(CLICLICK, ['kp:arrow-right']); return '';
   }
   throw new Error('Unknown action: ' + action);
 }
 
 function winPs(action, o) {
+  if (action === 'hoverclick') action = 'click';
+  if (action === 'key') return '';
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', path.join(__dirname, 'win.ps1'),
     '-Action', action, '-Proc', WIN_PROC];

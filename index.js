@@ -26,7 +26,8 @@ const CFG = {
   pageLoadMs: 3500,
   backRel: { x: 32, y: 22 },
   maxPages: 100,
-  sameThreshold: 8,   // top-of-page difference below this = "same page"
+  sameThreshold: 8,   // hero difference below this = same slide
+  heroFrac: 0.45,     // compare only the top 45% of the page (hero banner)
 };
 // ==================================================
 
@@ -44,7 +45,6 @@ async function shot(file, cropIt = true) {
     throw new Error('Capture file was not created. Check permissions or the Apple TV window.');
   }
 
-  // Retina fix: resize image to the window size in points
   const pw = parseInt(size.split(',')[0], 10);
   const norm = file + '.norm.png';
   await sharp(raw).resize({ width: pw }).toFile(norm);
@@ -66,6 +66,11 @@ async function grey(file) {
   const { data, info } = await sharp(file).greyscale().raw()
     .toBuffer({ resolveWithObject: true });
   return { data, w: info.width, h: info.height };
+}
+
+function heroRegion(g) {
+  const rows = Math.floor(g.h * CFG.heroFrac);
+  return { data: g.data.subarray(0, rows * g.w), w: g.w, h: rows };
 }
 
 function meanDiff(A, B) {
@@ -145,7 +150,7 @@ async function capturePage(name) {
     console.log(`  step ${i} ok (shift ${shift}px)`);
   }
 
-  // ---------- Stitch (skips the bottom TRIM px edge of each frame, no content lost) ----------
+  // ---------- Stitch ----------
   const meta = await sharp(frames[0].file).metadata();
   const w = meta.width, h = meta.height;
   const TRIM = 6;
@@ -186,7 +191,6 @@ async function calib() {
   await shot(path.join(OUT, 'calib_raw.png'), false);
   await shot(path.join(OUT, 'calib_crop.png'), true);
   console.log('Check shots/calib_raw.png and shots/calib_crop.png');
-  console.log('calib_crop.png should show only the page content.');
 }
 
 async function record() {
@@ -243,12 +247,11 @@ async function run() {
   console.log('\nAll done.');
 }
 
-// Save the position of the NEXT button (once)
 async function recordNext() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   ps('scrollup', { Amount: 80 });
   await sleep(1500);
-  console.log('Put the mouse on the NEXT button (do not click).');
+  console.log('Put the mouse on the NEXT arrow of the hero banner (do not click).');
   await rl.question('Then press Cmd+Tab to Terminal and press Enter: ');
   const [cx, cy] = ps('cursor').split(',').map(Number);
   const r = getRect();
@@ -257,8 +260,9 @@ async function recordNext() {
   rl.close();
 }
 
-// Full page screenshot -> click Next -> repeat. Stops when a page repeats (carousel looped)
-// or when the click does not change the page. Optional: node index.js auto 8  (max 8 pages)
+// Full page screenshot -> go to next slide -> repeat.
+// Stops when a slide repeats (carousel looped) or when Next stops working.
+// Optional limit for a quick test: node index.js auto 3
 async function auto() {
   if (!fs.existsSync(NEXT_FILE)) {
     console.log('next.json not found. First run: node index.js recordnext');
@@ -274,52 +278,49 @@ async function auto() {
     await shot(f);
     const g = await grey(f);
     fs.unlinkSync(f);
-    return g;
+    return heroRegion(g);
   };
 
-  const clickNext = async () => {
+  // IMPORTANT: scroll to the top first, then hover, then click
+  const goNext = async (method) => {
+    ps('scrollup', { Amount: 80 });
+    await sleep(1200);
     const r = getRect();
-    ps('click', { X: r.L + nx.x, Y: r.T + nx.y });
+    ps(method, { X: r.L + nx.x, Y: r.T + nx.y });
     await sleep(CFG.pageLoadMs);
   };
 
-  const tops = [];                 // top-of-page image of every captured page
+  const tops = [];
   let top = await grabTop('start');
-  let retried = false;
 
   for (let n = 1; n <= limit; n++) {
-    // Compare with every page captured so far
-    let matchIdx = -1, best = Infinity;
-    tops.forEach((t, idx) => {
-      const d = meanDiff(t, top);
-      if (d < best) { best = d; matchIdx = idx; }
-    });
-    if (tops.length) console.log(`  Closest earlier page: #${matchIdx + 1} (diff ${best.toFixed(2)})`);
-
-    if (matchIdx >= 0 && best < CFG.sameThreshold) {
-      if (matchIdx === tops.length - 1 && !retried) {
-        console.log('  Page did not change, retrying the click once...');
-        retried = true;
-        await clickNext();
-        top = await grabTop(`retry${n}`);
-        n--;
-        continue;
-      }
-      if (matchIdx === tops.length - 1) {
-        console.log('Click does not change the page. Last page reached. Stopping.');
-      } else {
-        console.log(`Back to page #${matchIdx + 1}: the carousel looped. Stopping.`);
-      }
-      break;
-    }
-    retried = false;
     tops.push(top);
-
     console.log(`\nPage ${n}`);
     await capturePage(`slide${n}`);
 
-    await clickNext();
-    top = await grabTop(n);
+    let moved = false;
+    for (const method of ['hoverclick', 'hoverclick', 'key']) {
+      await goNext(method);
+      const t = await grabTop(`n${n}`);
+      const d = meanDiff(tops[tops.length - 1], t);
+      console.log(`  After ${method}: change = ${d.toFixed(2)}`);
+      if (d >= CFG.sameThreshold) { top = t; moved = true; break; }
+    }
+    if (!moved) {
+      console.log('Next does not change the slide. Last page reached (or click position is wrong). Stopping.');
+      break;
+    }
+
+    let idx = -1, best = Infinity;
+    tops.forEach((t, i) => {
+      const d = meanDiff(t, top);
+      if (d < best) { best = d; idx = i; }
+    });
+    console.log(`  Closest earlier slide: #${idx + 1} (diff ${best.toFixed(2)})`);
+    if (best < CFG.sameThreshold) {
+      console.log(`Back to slide #${idx + 1}: the carousel looped. Stopping.`);
+      break;
+    }
   }
   console.log(`\nAll done. ${tops.length} page(s) captured.`);
 }
