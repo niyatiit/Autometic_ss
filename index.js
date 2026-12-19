@@ -18,8 +18,8 @@ const IS_MAC = process.platform === 'darwin';
 
 const CFG = {
   crop: IS_MAC
-    ? { left: 290, top: 36, right: 18, bottom: 30 }
-    : { left: 290, top: 34, right: 12, bottom: 30 },
+    ? { left: 282, top: 36, right: 18, bottom: 30 }
+    : { left: 282, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,
   settleMs: 2000,
   maxSteps: 60,
