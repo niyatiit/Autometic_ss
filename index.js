@@ -18,14 +18,15 @@ const IS_MAC = process.platform === 'darwin';
 
 const CFG = {
   crop: IS_MAC
-    ? { left: 280, top: 36, right: 18, bottom: 18 }
-    : { left: 280, top: 34, right: 12, bottom: 12 },
+    ? { left: 290, top: 36, right: 18, bottom: 30 }
+    : { left: 290, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,
-  settleMs: 1300,
+  settleMs: 2000,
   maxSteps: 60,
   pageLoadMs: 3500,
   backRel: { x: 32, y: 22 },
   maxPages: 100,
+  sameThreshold: 8,   // top-of-page difference below this = "same page"
 };
 // ==================================================
 
@@ -144,17 +145,33 @@ async function capturePage(name) {
     console.log(`  step ${i} ok (shift ${shift}px)`);
   }
 
+  // ---------- Stitch (skips the bottom TRIM px edge of each frame, no content lost) ----------
   const meta = await sharp(frames[0].file).metadata();
   const w = meta.width, h = meta.height;
-  const comps = [{ input: frames[0].file, left: 0, top: 0 }];
-  let y = h;
-  for (const f of frames.slice(1)) {
+  const TRIM = 6;
+  const comps = [];
+  let y = 0;
+
+  const multi = frames.length > 1;
+  const firstH = multi ? h - TRIM : h;
+  comps.push({
+    input: await sharp(frames[0].file)
+      .extract({ left: 0, top: 0, width: w, height: firstH }).toBuffer(),
+    left: 0, top: y,
+  });
+  y += firstH;
+
+  for (let k = 1; k < frames.length; k++) {
+    const f = frames[k];
+    const isLast = k === frames.length - 1;
+    const top = Math.max(0, h - f.shift - TRIM);
+    const hh = isLast ? h - top : f.shift;
     const buf = await sharp(f.file)
-      .extract({ left: 0, top: h - f.shift, width: w, height: f.shift })
-      .toBuffer();
+      .extract({ left: 0, top, width: w, height: hh }).toBuffer();
     comps.push({ input: buf, left: 0, top: y });
-    y += f.shift;
+    y += hh;
   }
+
   const out = path.join(OUT, `${name}_${Date.now()}.png`);
   await sharp({ create: { width: w, height: y, channels: 3, background: '#000' } })
     .composite(comps).png().toFile(out);
@@ -240,40 +257,71 @@ async function recordNext() {
   rl.close();
 }
 
-// Full page screenshot -> click Next -> repeat until the last page
+// Full page screenshot -> click Next -> repeat. Stops when a page repeats (carousel looped)
+// or when the click does not change the page. Optional: node index.js auto 8  (max 8 pages)
 async function auto() {
   if (!fs.existsSync(NEXT_FILE)) {
     console.log('next.json not found. First run: node index.js recordnext');
     return;
   }
   const nx = JSON.parse(fs.readFileSync(NEXT_FILE, 'utf8'));
-  let prevTop = null;
+  const limit = parseInt(process.argv[3], 10) || CFG.maxPages;
 
-  for (let n = 1; n <= CFG.maxPages; n++) {
+  const grabTop = async (tag) => {
     ps('scrollup', { Amount: 80 });
     await sleep(CFG.settleMs + 700);
+    const f = path.join(TMP, `top_${tag}.png`);
+    await shot(f);
+    const g = await grey(f);
+    fs.unlinkSync(f);
+    return g;
+  };
 
-    const topFile = path.join(TMP, `top_${n}.png`);
-    await shot(topFile);
-    const T = await grey(topFile);
-    fs.unlinkSync(topFile);
+  const clickNext = async () => {
+    const r = getRect();
+    ps('click', { X: r.L + nx.x, Y: r.T + nx.y });
+    await sleep(CFG.pageLoadMs);
+  };
 
-    if (prevTop && meanDiff(prevTop, T) < 3) {
-      console.log('Last page reached. Stopping.');
+  const tops = [];                 // top-of-page image of every captured page
+  let top = await grabTop('start');
+  let retried = false;
+
+  for (let n = 1; n <= limit; n++) {
+    // Compare with every page captured so far
+    let matchIdx = -1, best = Infinity;
+    tops.forEach((t, idx) => {
+      const d = meanDiff(t, top);
+      if (d < best) { best = d; matchIdx = idx; }
+    });
+    if (tops.length) console.log(`  Closest earlier page: #${matchIdx + 1} (diff ${best.toFixed(2)})`);
+
+    if (matchIdx >= 0 && best < CFG.sameThreshold) {
+      if (matchIdx === tops.length - 1 && !retried) {
+        console.log('  Page did not change, retrying the click once...');
+        retried = true;
+        await clickNext();
+        top = await grabTop(`retry${n}`);
+        n--;
+        continue;
+      }
+      if (matchIdx === tops.length - 1) {
+        console.log('Click does not change the page. Last page reached. Stopping.');
+      } else {
+        console.log(`Back to page #${matchIdx + 1}: the carousel looped. Stopping.`);
+      }
       break;
     }
-    prevTop = T;
+    retried = false;
+    tops.push(top);
 
     console.log(`\nPage ${n}`);
     await capturePage(`slide${n}`);
 
-    ps('scrollup', { Amount: 80 });
-    await sleep(1000);
-    const r = getRect();
-    ps('click', { X: r.L + nx.x, Y: r.T + nx.y });
-    await sleep(CFG.pageLoadMs);
+    await clickNext();
+    top = await grabTop(n);
   }
-  console.log('\nAll done.');
+  console.log(`\nAll done. ${tops.length} page(s) captured.`);
 }
 
 const cmd = process.argv[2];
@@ -284,7 +332,7 @@ try {
   else if (cmd === 'run') await run();
   else if (cmd === 'recordnext') await recordNext();
   else if (cmd === 'auto') await auto();
-  else console.log('Use: node index.js calib | page | record | run | recordnext | auto');
+  else console.log('Use: node index.js calib | page | record | run | recordnext | auto [maxPages]');
 } catch (e) {
   console.error('FAILED:', e.message);
 }
