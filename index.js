@@ -23,12 +23,13 @@ const CFG = {
     : { left: 280, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,     // fallback scroll amount
   slideThreshold: 3,   // banner change needed to count as a new slide
-  settleMs: 1000,      // wait after scrolling
+  settleMs: 700,       // wait after scrolling
   maxSteps: 60,        // safety limit of scroll steps
-  pageLoadMs: 2500,    // wait after a click for the new page to load
+  pageLoadMs: 2000,    // wait after a click for the new page to load
   maxSlides: 30,       // safety limit of banner slides per page
   sameThreshold: 8,    // change needed to say the detail page opened
   pageThreshold: 6,    // bigger change below the banner = we are on another page
+  matchThreshold: 15,  // smaller change = this is the slide we want
   heroFrac: 0.45,      // top part of the screen that holds the banner
   jpgQuality: 95,
   maxJpgHeight: 65000, // JPG cannot be taller than about 65535 px
@@ -122,7 +123,7 @@ function findShift(P, C) {
 // scroll through the current page, stitch the frames, save as JPG
 async function capturePage(name, outFile) {
   ps('scrollup', { Amount: 80 });              // go to the top
-  await sleep(CFG.settleMs + 300);
+  await sleep(CFG.settleMs);
 
   let prev = path.join(TMP, `${name}_0.png`);
   await shot(prev);
@@ -195,7 +196,7 @@ async function capturePage(name, outFile) {
 // scroll to the top and return the whole first screen
 async function grabScreen(tag) {
   ps('scrollup', { Amount: 80 });
-  await sleep(CFG.settleMs + 300);
+  await sleep(CFG.settleMs);
   const f = path.join(TMP, `top_${tag}.png`);
   await shot(f);
   const g = await grey(f);
@@ -225,6 +226,31 @@ function samePage(ref, now) {
   const d = meanDiff(A, B);
   console.log(`    page check: ${d.toFixed(2)} (limit ${CFG.pageThreshold})`);
   return d < CFG.pageThreshold;
+}
+
+// true when the screen is almost one plain colour (loading or "Content Unavailable")
+function isBlank(g) {
+  const count = new Array(256).fill(0);
+  let n = 0;
+  for (let i = 0; i < g.data.length; i += 7) { count[g.data[i]]++; n++; }
+  return Math.max(...count) / n > 0.97;
+}
+
+// wait until the page shows content; false if it stays blank (about 10 s)
+async function waitForContent() {
+  const f = path.join(TMP, 'wait.png');
+  for (let t = 1; t <= 8; t++) {
+    await shot(f);
+    const blank = isBlank(await grey(f));
+    fs.unlinkSync(f);
+    if (!blank) {
+      await sleep(1000);               // let the images finish loading
+      return true;
+    }
+    console.log(`    waiting for the page to load (${t})`);
+    await sleep(1000);
+  }
+  return false;
 }
 
 // click a saved position (stored relative to the window)
@@ -259,7 +285,7 @@ async function backToPage(c, ref) {
 async function nextSlide(c, ref, before, tag) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     ps('scrollup', { Amount: 80 });
-    await sleep(600);
+    await sleep(300);
     clickAt(c.next, 'hoverclick')   // your saved arrow position;
     await sleep(CFG.pageLoadMs);
     const screen = await grabScreen(`${tag}_${attempt}`);
@@ -273,6 +299,17 @@ async function nextSlide(c, ref, before, tag) {
     const d = meanDiff(before, t);
     console.log(`    Next click ${attempt}: change = ${d.toFixed(2)}`);
     if (d >= CFG.slideThreshold) return t;
+  }
+  return null;
+}
+
+// click ">" until the banner looks like the wanted slide (it may start anywhere)
+async function goToSlide(c, ref, target, tag, total) {
+  let current = await grabTop(tag);
+  for (let j = 0; j <= total && current; j++) {
+    if (meanDiff(target, current) < CFG.matchThreshold) return current;
+    if (!c.next) break;
+    current = await nextSlide(c, ref, current, `${tag}_${j}`);
   }
   return null;
 }
@@ -320,7 +357,7 @@ async function setup() {
 }
 
 // ---------- one sidebar page: showcase + detail pages ----------
-async function doPage(region, date, page, c) {
+async function doPage(region, date, page, c, detailOnly) {
   const nameOf = (n, d) => `${region}_appletvapp_desktop_${page.slug}_${date}_${n}${d ? '_d' : ''}.jpg`;
   const sDir = path.join(ROOT, page.folder, 'Showcase');
   const dDir = path.join(ROOT, page.folder, 'Detail Pages');
@@ -339,7 +376,8 @@ async function doPage(region, date, page, c) {
     tops.push(top);
     total = n;
     console.log(`\n  Showcase ${n}`);
-    await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)));
+    // detail-only mode still clicks through the slides to count them
+    if (!detailOnly) await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)));
 
     if (!c.next) { console.log('  No right arrow saved in config.json.'); break; }
 
@@ -354,43 +392,46 @@ async function doPage(region, date, page, c) {
       break;
     }
   }
-  console.log(`  ${total} showcase slide(s) captured for ${page.label}.`);
+  console.log(`  ${total} showcase slide(s) found for ${page.label}.`);
 
   // Phase B: capture the detail page of every slide
   if (!c.hero) { console.log('  No banner spot recorded, skipping detail pages.'); return; }
 
   for (let k = 1; k <= total; k++) {
     console.log(`\n  Detail ${k}`);
-    // leave the last detail page and go back to the main page
-    if (!(await backToPage(c, ref))) {
-      console.log('    Could not return to the main page. Stopping details.');
-      break;
-    }
+    let loaded = false;
+    // if the page does not load, go back and open it again (3 tries)
+    for (let attempt = 1; attempt <= 3 && !loaded; attempt++) {
+      if (!(await backToPage(c, ref))) {
+        console.log('    Could not return to the main page.');
+        break;
+      }
+      const before = await goToSlide(c, ref, tops[k - 1], `db${k}`, total);
+      if (!before) { console.log(`    Could not find slide ${k}.`); break; }
 
-    let before = await grabTop(`db${k}`);
-    for (let j = 1; j < k && before; j++) {   // move to slide k
-      before = await nextSlide(c, ref, before, `db${k}_${j}`);
+      clickAt(c.hero);                     // open the detail page
+      await sleep(CFG.pageLoadMs);
+      if (!(await waitForContent())) {
+        console.log(`    Page did not load (try ${attempt}).`);
+        continue;
+      }
+      // opened = the rows below the banner changed, or the banner changed a lot
+      const screen = await grabScreen(`da${k}`);
+      const d = meanDiff(before, heroRegion(screen));
+      if (samePage(ref, screen) && d < CFG.sameThreshold) {
+        console.log(`    Detail page did not open (change ${d.toFixed(2)}).`);
+        continue;
+      }
+      loaded = true;
     }
-    if (!before) { console.log(`    Could not reach slide ${k}. Skipping.`); continue; }
-    if (meanDiff(tops[k - 1], before) >= CFG.slideThreshold) {
-      console.log(`    Warning: this may not be the same banner as showcase ${k}.`);
-    }
-
-    clickAt(c.hero);                     // open the detail page
-    await sleep(CFG.pageLoadMs + 1500);
-    const after = await grabTop(`da${k}`);
-    const d = meanDiff(before, after);
-    if (d < CFG.sameThreshold) {
-      console.log(`    Detail page did not open (change ${d.toFixed(2)}). Skipping #${k}.`);
-      continue;
-    }
+    if (!loaded) { console.log(`    Skipping detail ${k}.`); continue; }
     await capturePage(`${page.key}d${k}`, path.join(dDir, nameOf(k, true)));
   }
 }
 
 // ---------- commands ----------
 
-// node index.js auto <region> [page]
+// node index.js auto <region> [page] [detail]
 async function auto() {
   const region = (process.argv[3] || '').toLowerCase();
   const only = (process.argv[4] || '').toLowerCase();
@@ -398,11 +439,12 @@ async function auto() {
   if (!fs.existsSync(CONFIG_FILE)) { console.log('config.json not found. First run: node index.js setup'); return; }
   const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
   const date = today();
+  const detailOnly = (process.argv[5] || '').toLowerCase() === 'detail';
 
   for (const p of PAGES) {
     if (only && p.key !== only) continue;
     if (!cfg[p.key]) { console.log(`No config for ${p.key}, skipping.`); continue; }
-    await doPage(region, date, p, cfg[p.key]);
+    await doPage(region, date, p, cfg[p.key], detailOnly);
   }
   console.log('\nAll done.');
 }
