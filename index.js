@@ -23,13 +23,14 @@ const CFG = {
     : { left: 280, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,     // fallback scroll amount
   slideThreshold: 3,   // banner change needed to count as a new slide
-  settleMs: 700,       // wait after scrolling
+  settleMs: 2000,       // wait after scrolling
   maxSteps: 60,        // safety limit of scroll steps
   pageLoadMs: 2000,    // wait after a click for the new page to load
   maxSlides: 30,       // safety limit of banner slides per page
   sameThreshold: 8,    // change needed to say the detail page opened
   pageThreshold: 6,    // bigger change below the banner = we are on another page
   matchThreshold: 15,  // smaller change = this is the slide we want
+  slideMs: 1200,       // wait for the banner to move after ">"
   heroFrac: 0.45,      // top part of the screen that holds the banner
   jpgQuality: 95,
   maxJpgHeight: 65000, // JPG cannot be taller than about 65535 px
@@ -58,6 +59,15 @@ function today() {
 function getRect() {
   const [L, T, W, H] = ps('rect').split(',').map(Number);
   return { L, T, W, H };
+}
+
+// how many "down" presses the last capture used
+let scrolled = 0;
+
+// press "up" enough times to really reach the top of a long page
+function toTop() {
+  ps('scrollup', { Amount: Math.max(80, scrolled + 40) });
+  scrolled = 0;
 }
 
 // ---------- screenshot and image helpers ----------
@@ -122,7 +132,7 @@ function findShift(P, C) {
 
 // scroll through the current page, stitch the frames, save as JPG
 async function capturePage(name, outFile) {
-  ps('scrollup', { Amount: 80 });              // go to the top
+  toTop();
   await sleep(CFG.settleMs);
 
   let prev = path.join(TMP, `${name}_0.png`);
@@ -132,15 +142,22 @@ async function capturePage(name, outFile) {
 
   for (let i = 1; i <= CFG.maxSteps; i++) {
     ps('scrolldown', { Amount: clicks });
+    scrolled += clicks;
     await sleep(CFG.settleMs);
     const cur = path.join(TMP, `${name}_${i}.png`);
     await shot(cur);
-    const P = await grey(prev), C = await grey(cur);
+    const P = await grey(prev);
+    let C = await grey(cur);
 
-    // nothing changed: bottom of the page
+    // looks unchanged: wait and look again, the page may still be loading
     if (meanDiff(P, C) < 1.5) {
-      fs.existsSync(cur) && fs.unlinkSync(cur);
-      break;
+      await sleep(2000);
+      await shot(cur);
+      C = await grey(cur);
+      if (meanDiff(P, C) < 1.5) {        // still the same: real bottom
+        fs.unlinkSync(cur);
+        break;
+      }
     }
     const { shift } = findShift(P, C);
     if (calibrated && shift < 20) {
@@ -193,15 +210,20 @@ async function capturePage(name, outFile) {
 
 // ---------- navigation helpers ----------
 
-// scroll to the top and return the whole first screen
-async function grabScreen(tag) {
-  ps('scrollup', { Amount: 80 });
-  await sleep(CFG.settleMs);
+// screenshot of what is visible now (no scrolling)
+async function peek(tag) {
   const f = path.join(TMP, `top_${tag}.png`);
   await shot(f);
   const g = await grey(f);
   fs.unlinkSync(f);
   return g;
+}
+
+// scroll to the top and return the whole first screen
+async function grabScreen(tag) {
+  toTop();
+  await sleep(CFG.settleMs);
+  return peek(tag);
 }
 
 // scroll to the top and return only the banner
@@ -239,7 +261,7 @@ function isBlank(g) {
 // wait until the page shows content; false if it stays blank (about 10 s)
 async function waitForContent() {
   const f = path.join(TMP, 'wait.png');
-  for (let t = 1; t <= 8; t++) {
+  for (let t = 1; t <= 20; t++) {
     await shot(f);
     const blank = isBlank(await grey(f));
     fs.unlinkSync(f);
@@ -284,16 +306,16 @@ async function backToPage(c, ref) {
 // click the arrow; return the new banner, or null if there is no new slide
 async function nextSlide(c, ref, before, tag) {
   for (let attempt = 1; attempt <= 3; attempt++) {
-    ps('scrollup', { Amount: 80 });
+    toTop();
     await sleep(300);
     clickAt(c.next, 'hoverclick')   // your saved arrow position;
-    await sleep(CFG.pageLoadMs);
-    const screen = await grabScreen(`${tag}_${attempt}`);
+    await sleep(CFG.slideMs);
+    const screen = await peek(`${tag}_${attempt}`);
     if (!samePage(ref, screen)) {
       await shot(path.join(TMP, 'other_page.png'));  // kept so you can look at it
       console.log('    The screen changed below the banner. See tmp/other_page.png');
-      await backToPage(c, ref);
-      return null;
+      if (!(await backToPage(c, ref))) return null;
+      continue;                        // try the arrow again
     }
     const t = heroRegion(screen);
     const d = meanDiff(before, t);
@@ -340,7 +362,7 @@ async function setup() {
 
     clickAt(c.sidebar);
     await sleep(CFG.pageLoadMs);
-    ps('scrollup', { Amount: 80 });
+    toTop();
     await sleep(1500);
 
     let a = await ask('2) Put the mouse on the RIGHT arrow of the top banner, then Enter (type n if this page has no banner arrows): ');
@@ -386,8 +408,14 @@ async function doPage(region, date, page, c, detailOnly) {
     top = t;
 
     // same banner as an earlier one: the carousel is back at the start
-    const idx = tops.findIndex(old => meanDiff(old, top) < CFG.slideThreshold);
+    const idx = tops.findIndex(old => meanDiff(old, top) < CFG.matchThreshold);
     if (idx !== -1) {
+      // back at slide 2 means the last capture was slide 1 again (its artwork moved)
+      if (idx === 1 && n > 2) {
+        total = n - 1;
+        tops.pop();
+        if (!detailOnly) fs.rmSync(path.join(sDir, nameOf(n, false)), { force: true });
+      }
       console.log(`  Carousel looped back to slide #${idx + 1}. Showcase done.`);
       break;
     }
@@ -400,26 +428,37 @@ async function doPage(region, date, page, c, detailOnly) {
   for (let k = 1; k <= total; k++) {
     console.log(`\n  Detail ${k}`);
     let loaded = false;
-    // if the page does not load, go back and open it again (3 tries)
-    for (let attempt = 1; attempt <= 3 && !loaded; attempt++) {
+    for (let attempt = 1; attempt <= 2 && !loaded; attempt++) {
       if (!(await backToPage(c, ref))) {
         console.log('    Could not return to the main page.');
         break;
       }
-      const before = await goToSlide(c, ref, tops[k - 1], `db${k}`, total);
+
+      // the showcase step ends on slide 1, so normally no click is needed for
+      // slide 1, and only one ">" click for each next slide
+      let before;
+      if (k === 1) {
+        before = await grabTop(`db${k}`);
+        if (total > 1 && meanDiff(tops[0], before) >= CFG.matchThreshold) {
+          const last = await goToSlide(c, ref, tops[total - 1], `db${k}`, total);
+          before = last && await nextSlide(c, ref, last, `db${k}_first`);
+        }
+      } else {
+        before = await goToSlide(c, ref, tops[k - 1], `db${k}`, total);
+      }
       if (!before) { console.log(`    Could not find slide ${k}.`); break; }
 
-      clickAt(c.hero);                     // open the detail page
+      clickAt(c.hero, 'hoverclick');       // open the detail page
       await sleep(CFG.pageLoadMs);
       if (!(await waitForContent())) {
-        console.log(`    Page did not load (try ${attempt}).`);
+        await shot(path.join(TMP, 'detail_failed.png'));
+        console.log(`    Page did not load (try ${attempt}). See tmp/detail_failed.png`);
         continue;
       }
-      // opened = the rows below the banner changed, or the banner changed a lot
-      const screen = await grabScreen(`da${k}`);
-      const d = meanDiff(before, heroRegion(screen));
-      if (samePage(ref, screen) && d < CFG.sameThreshold) {
-        console.log(`    Detail page did not open (change ${d.toFixed(2)}).`);
+      // opened only if the rows below the banner changed
+      // (the banner alone can move to the next slide by itself)
+      if (samePage(ref, await grabScreen(`da${k}`))) {
+        console.log('    Detail page did not open.');
         continue;
       }
       loaded = true;
