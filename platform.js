@@ -24,7 +24,7 @@ function macRect() {
   for (let t = 0; t < 6; t++) {
     try {
       run('osascript', ['-e', `tell application "${MAC_APP}" to activate`]);
-      spawnSync('sleep', ['0.6']);
+      spawnSync('sleep', ['0.2']);   // shorter wait = faster
       const out = run('osascript', ['-e', `
         tell application "System Events"
           tell process "${MAC_APP}"
@@ -77,7 +77,9 @@ function macPs(action, o) {
       run(CLICLICK, [`c:${o.X},${o.Y}`]); return '';
     case 'hoverclick': {
       const x = Number(o.X), y = Number(o.Y);
-      run(CLICLICK, [`m:${x},${y}`, 'w:500', `m:${x + 3},${y + 2}`, 'w:300', `c:${x + 3},${y + 2}`]);
+      // move over the banner first so ">" appears, then move onto it and click
+      run(CLICLICK, [`m:${x - 80},${y}`, 'w:700', `m:${x - 5},${y}`, 'w:200',
+        `m:${x},${y}`, 'w:700', `c:${x},${y}`]);
       return '';
     }
     case 'key':

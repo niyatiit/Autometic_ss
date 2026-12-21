@@ -23,9 +23,9 @@ const CFG = {
     : { left: 280, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,     // fallback scroll amount
   slideThreshold: 3,   // banner change needed to count as a new slide
-  settleMs: 2000,      // wait after scrolling
+  settleMs: 1000,      // wait after scrolling
   maxSteps: 60,        // safety limit of scroll steps
-  pageLoadMs: 3500,    // wait after a click for the new page to load
+  pageLoadMs: 2500,    // wait after a click for the new page to load
   maxSlides: 30,       // safety limit of banner slides per page
   sameThreshold: 8,    // change needed to say the detail page opened
   pageThreshold: 6,    // bigger change below the banner = we are on another page
@@ -122,7 +122,7 @@ function findShift(P, C) {
 // scroll through the current page, stitch the frames, save as JPG
 async function capturePage(name, outFile) {
   ps('scrollup', { Amount: 80 });              // go to the top
-  await sleep(CFG.settleMs + 700);
+  await sleep(CFG.settleMs + 300);
 
   let prev = path.join(TMP, `${name}_0.png`);
   await shot(prev);
@@ -195,12 +195,17 @@ async function capturePage(name, outFile) {
 // scroll to the top and return the whole first screen
 async function grabScreen(tag) {
   ps('scrollup', { Amount: 80 });
-  await sleep(CFG.settleMs + 700);
+  await sleep(CFG.settleMs + 300);
   const f = path.join(TMP, `top_${tag}.png`);
   await shot(f);
   const g = await grey(f);
   fs.unlinkSync(f);
   return g;
+}
+
+// scroll to the top and return only the banner
+async function grabTop(tag) {
+  return heroRegion(await grabScreen(tag));
 }
 
 // the rows under the banner: they stay the same when only the slide changes
@@ -217,7 +222,9 @@ function samePage(ref, now) {
     console.log('    Warning: make the window taller, cannot check the page.');
     return true;
   }
-  return meanDiff(A, B) < CFG.pageThreshold;
+  const d = meanDiff(A, B);
+  console.log(`    page check: ${d.toFixed(2)} (limit ${CFG.pageThreshold})`);
+  return d < CFG.pageThreshold;
 }
 
 // click a saved position (stored relative to the window)
@@ -248,23 +255,17 @@ async function backToPage(c, ref) {
   return false;
 }
 
-// where to click for the next slide
-function arrowPos(c) {
-  if (!IS_MAC) return c.next;
-  // on Mac the arrow is at the far right edge of the banner
-  return { x: getRect().W - CFG.crop.right - 8, y: c.next.y };
-}
-
 // click the arrow; return the new banner, or null if there is no new slide
 async function nextSlide(c, ref, before, tag) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     ps('scrollup', { Amount: 80 });
-    await sleep(1200);
-    clickAt(arrowPos(c), 'hoverclick');
+    await sleep(600);
+    clickAt(c.next, 'hoverclick')   // your saved arrow position;
     await sleep(CFG.pageLoadMs);
     const screen = await grabScreen(`${tag}_${attempt}`);
     if (!samePage(ref, screen)) {
-      console.log('    The click opened another page, not the next slide. Run setup again.');
+      await shot(path.join(TMP, 'other_page.png'));  // kept so you can look at it
+      console.log('    The screen changed below the banner. See tmp/other_page.png');
       await backToPage(c, ref);
       return null;
     }
