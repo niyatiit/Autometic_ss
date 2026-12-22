@@ -24,7 +24,7 @@ function macRect() {
   for (let t = 0; t < 6; t++) {
     try {
       run('osascript', ['-e', `tell application "${MAC_APP}" to activate`]);
-      spawnSync('sleep', ['0.1']);   // shorter wait = faster
+      spawnSync('sleep', ['0.1']);
       const out = run('osascript', ['-e', `
         tell application "System Events"
           tell process "${MAC_APP}"
@@ -43,6 +43,20 @@ function macRect() {
   throw lastErr;
 }
 
+function macMaximize() {
+  run('osascript', ['-e', `
+    tell application "Finder" to set b to bounds of window of desktop
+    tell application "${MAC_APP}" to activate
+    tell application "System Events"
+      tell process "${MAC_APP}"
+        set position of window 1 to {0, 25}
+        set size of window 1 to {item 3 of b, (item 4 of b) - 25}
+      end tell
+    end tell`]);
+  const r = macRect();
+  return `${r.x},${r.y},${r.w},${r.h}`;
+}
+
 function keyScroll(r, clicks, dir) {
   run(CLICLICK, [`m:${r.x + Math.round(r.w / 2)},${r.y + Math.round(r.h / 2)}`]);
   const code = dir < 0 ? 125 : 126;
@@ -56,6 +70,8 @@ function keyScroll(r, clicks, dir) {
 }
 
 function macPs(action, o) {
+  if (action === 'refresh') return '';
+  if (action === 'maximize') return macMaximize();
   if (action === 'cursor') {
     const out = run(CLICLICK, ['p']);
     const m = out.match(/(-?\d+)\s*,\s*(-?\d+)/);

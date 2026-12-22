@@ -22,9 +22,12 @@ const CFG = {
     : { left: 280, top: 34, right: 12, bottom: 30 },
   scrollClicks: 3,
   slideThreshold: 3,
-  settleMs: 1000,
+  settleMs: 700,
   maxSteps: 80,
   pageLoadMs: 1500,
+  popupMs: 1500,
+  popupThreshold: 4,
+  warmWaitMs: 1500,
   maxSlides: 30,
   sameThreshold: 8,
   pageThreshold: 6,
@@ -35,11 +38,14 @@ const CFG = {
   maxJpgHeight: 65000,
 };
 
+// trialFirst: detail 1 = click Free Trial button, screenshot pop-up, Cancel
+// allPopup:   every detail = click banner, screenshot pop-up, Cancel
 const PAGES = [
-  { key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home' },
-  { key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV' },
-  { key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS' },
-  { key: 'store', slug: 'store', label: 'Store', folder: 'Store' },
+  { key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home', skipFirst: true },
+  { key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV', trialFirst: true },
+  { key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS', trialFirst: true },
+  { key: 'store', slug: 'store', label: 'Store', folder: 'Store', allPopup: true,
+    settleMs: 1200, warmWaitMs: 5000, maxSteps: 150 },
 ];
 // ==================================================
 
@@ -140,7 +146,7 @@ async function shotLoaded(file) {
       await sleep(900);
       continue;
     }
-    await sleep(400);
+    await sleep(300);
     const f2 = file + '.b.png';
     await shot(f2);
     const g2 = await grey(f2);
@@ -152,12 +158,12 @@ async function shotLoaded(file) {
 }
 
 // scroll through the whole page once so every lazy image starts loading
-async function warmUp() {
+async function warmUp(page) {
   toTop();
   await sleep(600);
   let last = await peek('warm0');
   let same = 0;
-  for (let i = 1; i <= 80 && same < 2; i++) {
+  for (let i = 1; i <= (page.maxSteps || CFG.maxSteps) && same < 2; i++) {
     ps('scrolldown', { Amount: 10 });
     scrolled += 10;
     await sleep(450);
@@ -165,24 +171,26 @@ async function warmUp() {
     same = meanDiff(last, g) < 1.5 ? same + 1 : 0;
     last = g;
   }
-  await sleep(3000);
+  await sleep(page.warmWaitMs || CFG.warmWaitMs);
   toTop();
 }
 
 // ---------- full-page capture ----------
-async function capturePage(name, outFile) {
-  await warmUp();
-  await sleep(CFG.settleMs + 400);
+async function capturePage(name, outFile, page, warm = true) {
+  const settleMs = page.settleMs || CFG.settleMs;
+  if (warm) await warmUp(page);
+  else toTop();
+  await sleep(settleMs);
 
   let prev = path.join(TMP, `${name}_0.png`);
   await shotLoaded(prev);
   const frames = [{ file: prev, shift: 0 }];
   let clicks = 1, calibrated = false;
 
-  for (let i = 1; i <= CFG.maxSteps; i++) {
+  for (let i = 1; i <= (page.maxSteps || CFG.maxSteps); i++) {
     ps('scrolldown', { Amount: clicks });
     scrolled += clicks;
-    await sleep(CFG.settleMs);
+    await sleep(settleMs);
     const cur = path.join(TMP, `${name}_${i}.png`);
     const P = await grey(prev);
     let C = await shotLoaded(cur);
@@ -305,13 +313,49 @@ function pressBack() {
   if (IS_MAC) spawnSync('osascript', ['-e', 'tell application "System Events" to keystroke "[" using command down']);
 }
 
-// close the free-trial pop-up with Cancel (never Confirm)
+function hasDialog() {
+  try { return ps('hasdialog') === 'yes'; } catch { return false; }
+}
+
+// close an unexpected pop-up with Cancel (never Confirm)
 async function closeDialog() {
-  if (ps('hasdialog') !== 'yes') return false;
+  if (!hasDialog()) return false;
   ps('dismiss');
   await sleep(800);
-  if (ps('hasdialog') === 'yes') { ps('dismiss'); await sleep(800); }
+  if (hasDialog()) { ps('dismiss'); await sleep(800); }
   return true;
+}
+
+// open a pop-up, save its screenshot, then press Cancel
+async function capturePopup(c, pos, outFile) {
+  const before = await grabScreen('popup_before');
+  clickAt(pos, 'hoverclick');
+  await sleep(CFG.popupMs);
+
+  const file = path.join(TMP, 'popup.png');
+  await shot(file);
+  let g = await grey(file);
+  for (let t = 0; t < 5; t++) {
+    await sleep(500);
+    await shot(file);
+    const g2 = await grey(file);
+    const still = meanDiff(g, g2) < 1;
+    g = g2;
+    if (still) break;
+  }
+
+  const opened = meanDiff(before, g) >= CFG.popupThreshold;
+  if (opened) {
+    await sharp(file).jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
+    console.log(`    SAVED: ${path.relative(__dirname, outFile)}`);
+  }
+  clickAt(c.cancel);
+  await sleep(1000);
+  if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
+    throw new Error('Pop-up did not close. Press Cancel by hand, then run setup again.');
+  }
+  fs.unlinkSync(file);
+  return opened;
 }
 
 async function backToPage(c, ref) {
@@ -356,6 +400,18 @@ async function goToSlide(c, ref, target, tag, total) {
   return null;
 }
 
+// go back to the sidebar page and show slide number k
+async function showSlide(c, ref, tops, k, total) {
+  if (!(await backToPage(c, ref))) { console.log('    Could not return to the main page.'); return null; }
+  if (k !== 1) return goToSlide(c, ref, tops[k - 1], `db${k}`, total);
+  const before = await grabTop(`db${k}`);
+  if (total > 1 && meanDiff(tops[0], before) >= CFG.matchThreshold) {
+    const last = await goToSlide(c, ref, tops[total - 1], `db${k}`, total);
+    return last && nextSlide(c, ref, last, `db${k}_first`);
+  }
+  return before;
+}
+
 // ---------- setup: record all mouse positions once ----------
 async function setup() {
   ps('refresh');
@@ -369,7 +425,7 @@ async function setup() {
   };
 
   const switchKeys = IS_MAC ? 'Cmd+Tab' : 'Alt+Tab';
-  console.log(`For each position: move the mouse there (do NOT click), press ${switchKeys} to Terminal, press Enter.\n`);
+  console.log(`For each position: move the mouse there (do NOT click unless told), press ${switchKeys} to Terminal, press Enter.\n`);
   for (const p of PAGES) {
     console.log(`\n===== ${p.label} =====`);
     const c = {};
@@ -386,19 +442,29 @@ async function setup() {
     let a = await ask('2) Put the mouse on the RIGHT arrow of the top banner, then Enter (type n if none): ');
     if (a !== 'n') { c.next = record(); console.log('   saved', c.next); }
 
-    a = await ask('3) Put the mouse in the MIDDLE/RIGHT of the banner artwork (far from the Free Trial button), then Enter (type n if none): ');
+    a = await ask('3) Put the mouse in the MIDDLE of the banner artwork (far from the Free Trial button), then Enter (type n if none): ');
     if (a !== 'n') { c.hero = record(); console.log('   saved', c.hero); }
+
+    if (p.trialFirst) {
+      a = await ask('4) Show the FIRST slide. Put the mouse on the Free Trial button, then Enter (type n if none): ');
+      if (a !== 'n') { c.trial = record(); console.log('   saved', c.trial); }
+    }
+    if (p.trialFirst || p.allPopup) {
+      const how = p.allPopup ? 'the middle of the banner' : 'the Free Trial button';
+      a = await ask(`5) Click ${how} yourself to open the pop-up. Put the mouse on CANCEL (do NOT click Confirm), then Enter (type n if none): `);
+      if (a !== 'n') { c.cancel = record(); console.log('   saved', c.cancel); clickAt(c.cancel); }
+    }
 
     cfg[p.key] = c;
   }
   rl.close();
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
-  console.log('\nSaved config.json. Now run: node index.js auto es home');
+  console.log('\nSaved config.json. Now run: node index.js auto es');
 }
 
 // ---------- one sidebar page: showcase + detail pages ----------
 async function doPage(region, date, page, c, detailOnly) {
-  const nameOf = (n, d) => `${region}_appletvapp_desktop_${page.slug}_${date}_${n}${d ? '_d' : ''}.jpg`;
+  const nameOf = (n, d, slug = page.slug) => `${region}_appletvapp_desktop_${slug}_${date}_${n}${d ? '_d' : ''}.jpg`;
   const sDir = path.join(ROOT, region, page.folder, 'Showcase');
   const dDir = path.join(ROOT, region, page.folder, 'Detail Pages');
   fs.mkdirSync(sDir, { recursive: true });
@@ -412,12 +478,12 @@ async function doPage(region, date, page, c, detailOnly) {
   let top = heroRegion(ref);
   let total = 0;
 
-  // Phase A: showcase slides
+  // Phase A: showcase slides (the page is pre-loaded only once, before slide 1)
   for (let n = 1; n <= CFG.maxSlides; n++) {
     tops.push(top);
     total = n;
     console.log(`\n  Showcase ${n}`);
-    if (!detailOnly) await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)));
+    if (!detailOnly) await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)), page, n === 1);
 
     if (!c.next) { console.log('  No right arrow saved in config.json.'); break; }
 
@@ -439,31 +505,42 @@ async function doPage(region, date, page, c, detailOnly) {
   console.log(`  ${total} showcase slide(s) found for ${page.label}.`);
 
   // Phase B: detail pages
-  if (!c.hero) { console.log('  No banner spot recorded, skipping detail pages.'); return; }
-
   for (let k = 1; k <= total; k++) {
     console.log(`\n  Detail ${k}`);
+    if (page.skipFirst && k === 1) {
+      console.log('    Skipped here. It is copied from Apple TV detail 1.');
+      continue;
+    }
+    const outFile = path.join(dDir, nameOf(k, true));
+    const trial = page.trialFirst && k === 1;
+
+    // pop-up details (Store: all, Apple TV and MLS: first one)
+    if (page.allPopup || trial) {
+      const pos = trial ? c.trial : c.hero;
+      if (!pos || !c.cancel) { console.log('    Pop-up positions missing. Run setup again.'); continue; }
+      if (!(await showSlide(c, ref, tops, k, total))) { console.log(`    Could not find slide ${k}.`); continue; }
+      if (!(await capturePopup(c, pos, outFile))) { console.log('    Pop-up did not open.'); continue; }
+      if (page.key === 'appletv') {
+        const home = PAGES[0];
+        const homeDir = path.join(ROOT, region, home.folder, 'Detail Pages');
+        fs.mkdirSync(homeDir, { recursive: true });
+        fs.copyFileSync(outFile, path.join(homeDir, nameOf(1, true, home.slug)));
+        console.log('    Also saved as Home detail 1.');
+      }
+      continue;
+    }
+
+    // normal detail pages
+    if (!c.hero) { console.log('    No banner spot recorded.'); continue; }
     let loaded = false, promo = false;
     for (let attempt = 1; attempt <= 2 && !loaded; attempt++) {
-      if (!(await backToPage(c, ref))) { console.log('    Could not return to the main page.'); break; }
-
-      let before;
-      if (k === 1) {
-        before = await grabTop(`db${k}`);
-        if (total > 1 && meanDiff(tops[0], before) >= CFG.matchThreshold) {
-          const last = await goToSlide(c, ref, tops[total - 1], `db${k}`, total);
-          before = last && await nextSlide(c, ref, last, `db${k}_first`);
-        }
-      } else {
-        before = await goToSlide(c, ref, tops[k - 1], `db${k}`, total);
-      }
-      if (!before) { console.log(`    Could not find slide ${k}.`); break; }
+      if (!(await showSlide(c, ref, tops, k, total))) { console.log(`    Could not find slide ${k}.`); break; }
 
       clickAt(c.hero, 'hoverclick');
       await sleep(CFG.pageLoadMs);
 
       if (await closeDialog()) {
-        console.log('    Free-trial pop-up appeared (Cancel pressed). This slide has no detail page.');
+        console.log('    Unexpected pop-up (Cancel pressed). Slide skipped.');
         promo = true;
         break;
       }
@@ -480,7 +557,7 @@ async function doPage(region, date, page, c, detailOnly) {
     }
     if (promo) continue;
     if (!loaded) { console.log(`    Skipping detail ${k}.`); continue; }
-    await capturePage(`${page.key}d${k}`, path.join(dDir, nameOf(k, true)));
+    await capturePage(`${page.key}d${k}`, outFile, page);
   }
 }
 
