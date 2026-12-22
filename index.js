@@ -2,41 +2,39 @@
 // For each sidebar page: all showcase slides first, then their detail pages.
 import fs from 'fs';
 import path from 'path';
-import { spawnSync } from 'child_process';  // used for the Back shortcut on Mac
-import sharp from 'sharp';                      // image crop / resize / stitch
-import readline from 'readline/promises';       // questions in the terminal (setup)
+import { spawnSync } from 'child_process';
+import sharp from 'sharp';
+import readline from 'readline/promises';
 import { fileURLToPath } from 'url';
-import { ps } from './platform.js';             // mouse, keyboard and capture for Mac / Windows
+import { ps } from './platform.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const TMP = path.join(__dirname, 'tmp');                // temporary screenshots
-const ROOT = path.join(__dirname, 'AppleTvApp');        // final JPG files
-const CONFIG_FILE = path.join(__dirname, 'config.json'); // saved mouse positions
+const TMP = path.join(__dirname, 'tmp');
+const ROOT = path.join(__dirname, 'AppleTvApp');
+const CONFIG_FILE = path.join(__dirname, 'config.json');
 for (const d of [TMP, ROOT]) fs.mkdirSync(d, { recursive: true });
 
 // ===================== CONFIG =====================
 const IS_MAC = process.platform === 'darwin';
 const CFG = {
-  // pixels cut from each side of the window (sidebar, title bar, borders)
   crop: IS_MAC
     ? { left: 280, top: 36, right: 18, bottom: 30 }
     : { left: 280, top: 34, right: 12, bottom: 30 },
-  scrollClicks: 3,     // fallback scroll amount
-  slideThreshold: 3,   // banner change needed to count as a new slide
-  settleMs: 2000,       // wait after scrolling
-  maxSteps: 60,        // safety limit of scroll steps
-  pageLoadMs: 2000,    // wait after a click for the new page to load
-  maxSlides: 30,       // safety limit of banner slides per page
-  sameThreshold: 8,    // change needed to say the detail page opened
-  pageThreshold: 6,    // bigger change below the banner = we are on another page
-  matchThreshold: 15,  // smaller change = this is the slide we want
-  slideMs: 1200,       // wait for the banner to move after ">"
-  heroFrac: 0.45,      // top part of the screen that holds the banner
+  scrollClicks: 3,
+  slideThreshold: 3,
+  settleMs: 1000,
+  maxSteps: 80,
+  pageLoadMs: 1500,
+  maxSlides: 30,
+  sameThreshold: 8,
+  pageThreshold: 6,
+  matchThreshold: 15,
+  slideMs: 900,
+  heroFrac: 0.45,
   jpgQuality: 95,
-  maxJpgHeight: 65000, // JPG cannot be taller than about 65535 px
+  maxJpgHeight: 65000,
 };
 
-// sidebar pages, captured in this order
 const PAGES = [
   { key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home' },
   { key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV' },
@@ -45,34 +43,26 @@ const PAGES = [
 ];
 // ==================================================
 
-// pause for the given milliseconds
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// today's date as yyyy-mm-dd, used in file names
 function today() {
   const d = new Date();
   const p = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-// position and size of the Apple TV window
 function getRect() {
   const [L, T, W, H] = ps('rect').split(',').map(Number);
   return { L, T, W, H };
 }
 
-// how many "down" presses the last capture used
 let scrolled = 0;
-
-// press "up" enough times to really reach the top of a long page
 function toTop() {
   ps('scrollup', { Amount: Math.max(80, scrolled + 40) });
   scrolled = 0;
 }
 
 // ---------- screenshot and image helpers ----------
-
-// capture the window, resize Retina images to normal size, crop, delete temp files
 async function shot(file, cropIt = true) {
   const raw = file + '.raw.png';
   const size = ps('capture', { Out: raw });
@@ -92,19 +82,16 @@ async function shot(file, cropIt = true) {
   fs.unlinkSync(norm);
 }
 
-// load an image as greyscale numbers for fast comparison
 async function grey(file) {
   const { data, info } = await sharp(file).greyscale().raw().toBuffer({ resolveWithObject: true });
   return { data, w: info.width, h: info.height };
 }
 
-// keep only the banner part of a screen
 function heroRegion(g) {
-  const rows = Math.floor(g.h * CFG.heroFrac);
+  const rows = Math.min(Math.floor(g.h * CFG.heroFrac), Math.floor(g.w * 0.45));
   return { data: g.data.subarray(0, rows * g.w), w: g.w, h: rows };
 }
 
-// average pixel difference of two images (0 = same)
 function meanDiff(A, B) {
   if (A.w !== B.w || A.h !== B.h) return 999;
   let sum = 0, n = 0;
@@ -112,7 +99,6 @@ function meanDiff(A, B) {
   return sum / n;
 }
 
-// find how many pixels the page scrolled between two frames (best overlap)
 function findShift(P, C) {
   const { w, h } = P;
   let best = -1, bestScore = Infinity;
@@ -128,15 +114,68 @@ function findShift(P, C) {
   return { shift: best, score: bestScore };
 }
 
-// ---------- full-page capture ----------
+// share of the screen height covered by the longest plain-colour block (image not loaded yet)
+function blankShare(g) {
+  let run = 0, best = 0;
+  for (let y = 0; y < g.h; y += 2) {
+    let min = 255, max = 0;
+    for (let x = 0; x < g.w; x += 8) {
+      const v = g.data[y * g.w + x];
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (max - min < 6) { run += 2; if (run > best) best = run; } else run = 0;
+  }
+  return best / g.h;
+}
 
-// scroll through the current page, stitch the frames, save as JPG
-async function capturePage(name, outFile) {
+// screenshot that waits until images are loaded and the screen has stopped changing
+async function shotLoaded(file) {
+  let g;
+  for (let t = 1; t <= 10; t++) {
+    await shot(file);
+    g = await grey(file);
+    if (blankShare(g) >= 0.2) {
+      console.log(`    images still loading (${t})`);
+      await sleep(900);
+      continue;
+    }
+    await sleep(400);
+    const f2 = file + '.b.png';
+    await shot(f2);
+    const g2 = await grey(f2);
+    if (meanDiff(g, g2) < 1) { fs.unlinkSync(f2); return g2; }
+    fs.renameSync(f2, file);
+    g = g2;
+  }
+  return g;
+}
+
+// scroll through the whole page once so every lazy image starts loading
+async function warmUp() {
   toTop();
-  await sleep(CFG.settleMs);
+  await sleep(600);
+  let last = await peek('warm0');
+  let same = 0;
+  for (let i = 1; i <= 80 && same < 2; i++) {
+    ps('scrolldown', { Amount: 10 });
+    scrolled += 10;
+    await sleep(450);
+    const g = await peek('warm');
+    same = meanDiff(last, g) < 1.5 ? same + 1 : 0;
+    last = g;
+  }
+  await sleep(3000);
+  toTop();
+}
+
+// ---------- full-page capture ----------
+async function capturePage(name, outFile) {
+  await warmUp();
+  await sleep(CFG.settleMs + 400);
 
   let prev = path.join(TMP, `${name}_0.png`);
-  await shot(prev);
+  await shotLoaded(prev);
   const frames = [{ file: prev, shift: 0 }];
   let clicks = 1, calibrated = false;
 
@@ -145,40 +184,27 @@ async function capturePage(name, outFile) {
     scrolled += clicks;
     await sleep(CFG.settleMs);
     const cur = path.join(TMP, `${name}_${i}.png`);
-    await shot(cur);
     const P = await grey(prev);
-    let C = await grey(cur);
+    let C = await shotLoaded(cur);
 
-    // looks unchanged: wait and look again, the page may still be loading
     if (meanDiff(P, C) < 1.5) {
-      await sleep(2000);
-      await shot(cur);
-      C = await grey(cur);
-      if (meanDiff(P, C) < 1.5) {        // still the same: real bottom
-        fs.unlinkSync(cur);
-        break;
-      }
+      await sleep(1500);
+      C = await shotLoaded(cur);
+      if (meanDiff(P, C) < 1.5) { fs.unlinkSync(cur); break; }
     }
     const { shift } = findShift(P, C);
-    if (calibrated && shift < 20) {
-      fs.existsSync(cur) && fs.unlinkSync(cur);
-      break;
-    }
-    // first step: choose a scroll amount of about 60% of the screen
+    if (calibrated && shift < 12) { fs.existsSync(cur) && fs.unlinkSync(cur); break; }
     if (!calibrated) {
       calibrated = true;
-      if (shift >= 5) {
-        clicks = Math.max(1, Math.floor((0.6 * P.h) / (shift / clicks)));
-      } else {
-        clicks = CFG.scrollClicks;
-      }
+      if (shift >= 5) clicks = Math.max(1, Math.floor((0.6 * P.h) / (shift / clicks)));
+      else clicks = CFG.scrollClicks;
     }
     frames.push({ file: cur, shift });
     prev = cur;
     console.log(`    step ${i} ok (shift ${shift}px)`);
   }
 
-  // stitch: take the first frame, then only the new part of each next frame
+  // stitch: first frame whole, then only the new part of each next frame
   const meta = await sharp(frames[0].file).metadata();
   const w = meta.width, h = meta.height, TRIM = 6;
   const comps = [];
@@ -209,8 +235,6 @@ async function capturePage(name, outFile) {
 }
 
 // ---------- navigation helpers ----------
-
-// screenshot of what is visible now (no scrolling)
 async function peek(tag) {
   const f = path.join(TMP, `top_${tag}.png`);
   await shot(f);
@@ -219,38 +243,34 @@ async function peek(tag) {
   return g;
 }
 
-// scroll to the top and return the whole first screen
 async function grabScreen(tag) {
   toTop();
   await sleep(CFG.settleMs);
   return peek(tag);
 }
 
-// scroll to the top and return only the banner
 async function grabTop(tag) {
   return heroRegion(await grabScreen(tag));
 }
 
-// the rows under the banner: they stay the same when only the slide changes
 function belowBanner(g) {
   const start = Math.round(g.w * 0.57);
-  if (g.h - start < 40) return null;   // window too short to check
+  if (g.h - start < 40) return null;
   return { data: g.data.subarray(start * g.w), w: g.w, h: g.h - start };
 }
 
-// are both screens the same sidebar page?
 function samePage(ref, now) {
   const A = belowBanner(ref), B = belowBanner(now);
   if (!A || !B) {
-    console.log('    Warning: make the window taller, cannot check the page.');
-    return true;
+    const d = meanDiff(ref, now);
+    console.log(`    page check (whole screen): ${d.toFixed(2)}`);
+    return d < CFG.sameThreshold;
   }
   const d = meanDiff(A, B);
   console.log(`    page check: ${d.toFixed(2)} (limit ${CFG.pageThreshold})`);
   return d < CFG.pageThreshold;
 }
 
-// true when the screen is almost one plain colour (loading or "Content Unavailable")
 function isBlank(g) {
   const count = new Array(256).fill(0);
   let n = 0;
@@ -258,42 +278,44 @@ function isBlank(g) {
   return Math.max(...count) / n > 0.97;
 }
 
-// wait until the page shows content; false if it stays blank (about 10 s)
 async function waitForContent() {
   const f = path.join(TMP, 'wait.png');
   for (let t = 1; t <= 20; t++) {
     await shot(f);
     const blank = isBlank(await grey(f));
     fs.unlinkSync(f);
-    if (!blank) {
-      await sleep(1000);               // let the images finish loading
-      return true;
-    }
+    if (!blank) { await sleep(400); return true; }
     console.log(`    waiting for the page to load (${t})`);
-    await sleep(1000);
+    await sleep(700);
   }
   return false;
 }
 
-// click a saved position (stored relative to the window)
 function clickAt(pos, method = 'click') {
   const r = getRect();
   ps(method, { X: r.L + pos.x, Y: r.T + pos.y });
 }
 
-// open a page from the sidebar
 async function openPage(cfgPage) {
   clickAt(cfgPage.sidebar);
   await sleep(CFG.pageLoadMs);
 }
 
-// Back in the TV app (Cmd+[), Mac only
 function pressBack() {
   if (IS_MAC) spawnSync('osascript', ['-e', 'tell application "System Events" to keystroke "[" using command down']);
 }
 
-// return to the main sidebar page; false if it could not get there
+// close the free-trial pop-up with Cancel (never Confirm)
+async function closeDialog() {
+  if (ps('hasdialog') !== 'yes') return false;
+  ps('dismiss');
+  await sleep(800);
+  if (ps('hasdialog') === 'yes') { ps('dismiss'); await sleep(800); }
+  return true;
+}
+
 async function backToPage(c, ref) {
+  await closeDialog();
   for (let t = 0; t < 3; t++) {
     await openPage(c);
     if (samePage(ref, await grabScreen('back'))) return true;
@@ -303,19 +325,18 @@ async function backToPage(c, ref) {
   return false;
 }
 
-// click the arrow; return the new banner, or null if there is no new slide
 async function nextSlide(c, ref, before, tag) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     toTop();
-    await sleep(300);
-    clickAt(c.next, 'hoverclick')   // your saved arrow position;
+    await sleep(250);
+    clickAt(c.next, 'hoverclick');
     await sleep(CFG.slideMs);
     const screen = await peek(`${tag}_${attempt}`);
     if (!samePage(ref, screen)) {
-      await shot(path.join(TMP, 'other_page.png'));  // kept so you can look at it
+      await shot(path.join(TMP, 'other_page.png'));
       console.log('    The screen changed below the banner. See tmp/other_page.png');
       if (!(await backToPage(c, ref))) return null;
-      continue;                        // try the arrow again
+      continue;
     }
     const t = heroRegion(screen);
     const d = meanDiff(before, t);
@@ -325,7 +346,6 @@ async function nextSlide(c, ref, before, tag) {
   return null;
 }
 
-// click ">" until the banner looks like the wanted slide (it may start anywhere)
 async function goToSlide(c, ref, target, tag, total) {
   let current = await grabTop(tag);
   for (let j = 0; j <= total && current; j++) {
@@ -338,13 +358,10 @@ async function goToSlide(c, ref, target, tag, total) {
 
 // ---------- setup: record all mouse positions once ----------
 async function setup() {
+  ps('refresh');
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const cfg = {};
-  const ask = async (msg) => {
-    const a = await rl.question(msg);
-    return a.trim().toLowerCase();
-  };
-  // current mouse position, relative to the Apple TV window
+  const ask = async (msg) => (await rl.question(msg)).trim().toLowerCase();
   const record = () => {
     const [cx, cy] = ps('cursor').split(',').map(Number);
     const r = getRect();
@@ -360,15 +377,16 @@ async function setup() {
     c.sidebar = record();
     console.log('   saved', c.sidebar);
 
+    ps('refresh');
     clickAt(c.sidebar);
-    await sleep(CFG.pageLoadMs);
+    await sleep(CFG.pageLoadMs + 1000);
     toTop();
-    await sleep(1500);
+    await sleep(1000);
 
-    let a = await ask('2) Put the mouse on the RIGHT arrow of the top banner, then Enter (type n if this page has no banner arrows): ');
+    let a = await ask('2) Put the mouse on the RIGHT arrow of the top banner, then Enter (type n if none): ');
     if (a !== 'n') { c.next = record(); console.log('   saved', c.next); }
 
-    a = await ask('3) Put the mouse on the banner spot that opens the DETAIL page (not a button), then Enter (type n if none): ');
+    a = await ask('3) Put the mouse in the MIDDLE/RIGHT of the banner artwork (far from the Free Trial button), then Enter (type n if none): ');
     if (a !== 'n') { c.hero = record(); console.log('   saved', c.hero); }
 
     cfg[p.key] = c;
@@ -381,24 +399,24 @@ async function setup() {
 // ---------- one sidebar page: showcase + detail pages ----------
 async function doPage(region, date, page, c, detailOnly) {
   const nameOf = (n, d) => `${region}_appletvapp_desktop_${page.slug}_${date}_${n}${d ? '_d' : ''}.jpg`;
-  const sDir = path.join(ROOT, page.folder, 'Showcase');
-  const dDir = path.join(ROOT, page.folder, 'Detail Pages');
+  const sDir = path.join(ROOT, region, page.folder, 'Showcase');
+  const dDir = path.join(ROOT, region, page.folder, 'Detail Pages');
   fs.mkdirSync(sDir, { recursive: true });
   fs.mkdirSync(dDir, { recursive: true });
   console.log(`\n########## ${page.label} (${page.slug}) ##########`);
 
+  await closeDialog();
   await openPage(c);
-  const tops = [];                       // banner of every captured slide
-  const ref = await grabScreen('start');  // how the main page looks
+  const tops = [];
+  const ref = await grabScreen('start');
   let top = heroRegion(ref);
   let total = 0;
 
-  // Phase A: capture every showcase slide
+  // Phase A: showcase slides
   for (let n = 1; n <= CFG.maxSlides; n++) {
     tops.push(top);
     total = n;
     console.log(`\n  Showcase ${n}`);
-    // detail-only mode still clicks through the slides to count them
     if (!detailOnly) await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)));
 
     if (!c.next) { console.log('  No right arrow saved in config.json.'); break; }
@@ -407,10 +425,8 @@ async function doPage(region, date, page, c, detailOnly) {
     if (!t) { console.log('  No new slide. Showcase done.'); break; }
     top = t;
 
-    // same banner as an earlier one: the carousel is back at the start
     const idx = tops.findIndex(old => meanDiff(old, top) < CFG.matchThreshold);
     if (idx !== -1) {
-      // back at slide 2 means the last capture was slide 1 again (its artwork moved)
       if (idx === 1 && n > 2) {
         total = n - 1;
         tops.pop();
@@ -422,20 +438,15 @@ async function doPage(region, date, page, c, detailOnly) {
   }
   console.log(`  ${total} showcase slide(s) found for ${page.label}.`);
 
-  // Phase B: capture the detail page of every slide
+  // Phase B: detail pages
   if (!c.hero) { console.log('  No banner spot recorded, skipping detail pages.'); return; }
 
   for (let k = 1; k <= total; k++) {
     console.log(`\n  Detail ${k}`);
-    let loaded = false;
+    let loaded = false, promo = false;
     for (let attempt = 1; attempt <= 2 && !loaded; attempt++) {
-      if (!(await backToPage(c, ref))) {
-        console.log('    Could not return to the main page.');
-        break;
-      }
+      if (!(await backToPage(c, ref))) { console.log('    Could not return to the main page.'); break; }
 
-      // the showcase step ends on slide 1, so normally no click is needed for
-      // slide 1, and only one ">" click for each next slide
       let before;
       if (k === 1) {
         before = await grabTop(`db${k}`);
@@ -448,29 +459,32 @@ async function doPage(region, date, page, c, detailOnly) {
       }
       if (!before) { console.log(`    Could not find slide ${k}.`); break; }
 
-      clickAt(c.hero, 'hoverclick');       // open the detail page
+      clickAt(c.hero, 'hoverclick');
       await sleep(CFG.pageLoadMs);
+
+      if (await closeDialog()) {
+        console.log('    Free-trial pop-up appeared (Cancel pressed). This slide has no detail page.');
+        promo = true;
+        break;
+      }
       if (!(await waitForContent())) {
         await shot(path.join(TMP, 'detail_failed.png'));
         console.log(`    Page did not load (try ${attempt}). See tmp/detail_failed.png`);
         continue;
       }
-      // opened only if the rows below the banner changed
-      // (the banner alone can move to the next slide by itself)
       if (samePage(ref, await grabScreen(`da${k}`))) {
         console.log('    Detail page did not open.');
         continue;
       }
       loaded = true;
     }
+    if (promo) continue;
     if (!loaded) { console.log(`    Skipping detail ${k}.`); continue; }
     await capturePage(`${page.key}d${k}`, path.join(dDir, nameOf(k, true)));
   }
 }
 
 // ---------- commands ----------
-
-// node index.js auto <region> [page] [detail]
 async function auto() {
   const region = (process.argv[3] || '').toLowerCase();
   const only = (process.argv[4] || '').toLowerCase();
@@ -480,6 +494,7 @@ async function auto() {
   const date = today();
   const detailOnly = (process.argv[5] || '').toLowerCase() === 'detail';
 
+  ps('refresh');
   for (const p of PAGES) {
     if (only && p.key !== only) continue;
     if (!cfg[p.key]) { console.log(`No config for ${p.key}, skipping.`); continue; }
@@ -488,11 +503,17 @@ async function auto() {
   console.log('\nAll done.');
 }
 
-// node index.js calib : test screenshots to check the crop values
 async function calib() {
+  ps('refresh');
   await shot(path.join(TMP, 'calib_raw.png'), false);
   await shot(path.join(TMP, 'calib_crop.png'), true);
   console.log('Check tmp/calib_raw.png and tmp/calib_crop.png');
+}
+
+async function maximize() {
+  const r = ps('maximize');
+  console.log('Window is now (x,y,width,height):', r);
+  console.log('Now run: node index.js calib, then node index.js setup');
 }
 
 const cmd = process.argv[2];
@@ -500,7 +521,8 @@ try {
   if (cmd === 'calib') await calib();
   else if (cmd === 'setup') await setup();
   else if (cmd === 'auto') await auto();
-  else console.log('Use: node index.js calib | setup | auto <region> [home|appletv|mls|store]');
+  else if (cmd === 'maximize') await maximize();
+  else console.log('Use: node index.js maximize | calib | setup | auto <region> [home|appletv|mls|store]');
 } catch (e) {
   console.error('FAILED:', e.message);
 }
