@@ -12,6 +12,9 @@ const MAC_APP = 'TV';
 const LOCAL_CLICLICK = path.join(__dirname, 'cliclick');
 const CLICLICK = fs.existsSync(LOCAL_CLICLICK) ? LOCAL_CLICLICK : 'cliclick';
 
+let cachedRect = null;
+let cursorCentered = false;
+
 function run(cmd, args) {
   const r = spawnSync(cmd, args, { encoding: 'utf8' });
   if (r.error) throw new Error(`${cmd} could not start: ${r.error.message}`);
@@ -19,13 +22,13 @@ function run(cmd, args) {
   return (r.stdout || '').trim();
 }
 
-function macRect() {
+function macRect(activate = false) {
   let lastErr;
   for (let t = 0; t < 6; t++) {
     try {
-      run('osascript', ['-e', `tell application "${MAC_APP}" to activate`]);
-      spawnSync('sleep', ['0.1']);
+      const actLine = activate ? `tell application "${MAC_APP}" to activate\ndelay 0.1` : '';
       const out = run('osascript', ['-e', `
+        ${actLine}
         tell application "System Events"
           tell process "${MAC_APP}"
             set p to position of window 1
@@ -34,10 +37,14 @@ function macRect() {
           end tell
         end tell`]);
       const [x, y, w, h] = out.split(',').map(n => parseInt(n, 10));
-      return { x, y, w, h };
+      if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) {
+        throw new Error(`Invalid window bounds: ${out}`);
+      }
+      cachedRect = { x, y, w, h };
+      return cachedRect;
     } catch (e) {
       lastErr = e;
-      spawnSync('sleep', ['1']);
+      spawnSync('sleep', ['0.5']);
     }
   }
   throw lastErr;
@@ -53,60 +60,158 @@ function macMaximize() {
         set size of window 1 to {item 3 of b, (item 4 of b) - 25}
       end tell
     end tell`]);
-  const r = macRect();
+  cursorCentered = false;
+  const r = macRect(false);
   return `${r.x},${r.y},${r.w},${r.h}`;
 }
 
+function getMacRect(forceRefresh = false) {
+  if (forceRefresh || !cachedRect) return macRect(true);
+  return cachedRect;
+}
+
+function ensureCenterCursor(r) {
+  if (cursorCentered) return;
+  const cx = r.x + Math.round(r.w * 0.52);
+  const cy = r.y + Math.round(r.h * 0.55);
+  run(CLICLICK, [`m:${cx},${cy}`]);
+  cursorCentered = true;
+}
+
 function keyScroll(r, clicks, dir) {
-  run(CLICLICK, [`m:${r.x + Math.round(r.w / 2)},${r.y + Math.round(r.h / 2)}`]);
+  const n = Math.max(1, Math.round(Number(clicks) || 0));
+  if (n <= 0) return;
+  ensureCenterCursor(r);
+  // 125 = Down arrow, 126 = Up arrow
   const code = dir < 0 ? 125 : 126;
+  const delaySec = n >= 15 ? '0.004' : '0.006';
   run('osascript', ['-e', `
     tell application "System Events"
-      repeat ${clicks} times
+      repeat ${n} times
         key code ${code}
-        delay 0.01
+        delay ${delaySec}
       end repeat
     end tell`]);
 }
 
+function macHasDialog() {
+  try {
+    const out = run('osascript', ['-e', `
+      tell application "System Events"
+        tell process "${MAC_APP}"
+          if (count of windows) > 1 then return "yes"
+          try
+            if (count of sheets of window 1) > 0 then return "yes"
+          end try
+          return "no"
+        end tell
+      end tell`]);
+    return out === 'yes' ? 'yes' : 'no';
+  } catch {
+    return 'no';
+  }
+}
+
+function macDismissDialog() {
+  cursorCentered = false;
+  try {
+    // Only click a safe Cancel button (never Confirm / Buy / Subscribe), otherwise press Escape.
+    const out = run('osascript', ['-e', `
+      tell application "System Events"
+        tell process "${MAC_APP}"
+          try
+            if (count of sheets of window 1) > 0 then
+              if exists button "Cancel" of sheet 1 of window 1 then
+                click button "Cancel" of sheet 1 of window 1
+                return "cancel"
+              end if
+            end if
+          end try
+          try
+            if (count of windows) > 1 then
+              if exists button "Cancel" of window 1 then
+                click button "Cancel" of window 1
+                return "cancel"
+              end if
+            end if
+          end try
+          key code 53
+          return "esc"
+        end tell
+      end tell`]);
+    return out;
+  } catch {
+    return 'none';
+  }
+}
+
 function macPs(action, o) {
-  if (action === 'refresh') return '';
+  if (action === 'refresh') {
+    cursorCentered = false;
+    const r = macRect(true);
+    return `${r.x},${r.y},${r.w},${r.h}`;
+  }
   if (action === 'maximize') return macMaximize();
   if (action === 'cursor') {
+    cursorCentered = false;
     const out = run(CLICLICK, ['p']);
     const m = out.match(/(-?\d+)\s*,\s*(-?\d+)/);
     if (!m) throw new Error('Could not read cursor position: ' + out);
     return `${m[1]},${m[2]}`;
   }
-  const r = macRect();
+  if (action === 'hasdialog') return macHasDialog();
+  if (action === 'dismiss') return macDismissDialog();
+  if (action === 'back') {
+    cursorCentered = false;
+    run('osascript', ['-e', `
+      tell application "${MAC_APP}" to activate
+      tell application "System Events" to keystroke "[" using command down`]);
+    return '';
+  }
+
+  const r = getMacRect(action === 'rect');
   switch (action) {
     case 'rect':
       return `${r.x},${r.y},${r.w},${r.h}`;
     case 'capture':
-      run('screencapture', ['-x', '-R', `${r.x},${r.y},${r.w},${r.h}`, o.Out]);
+      try {
+        run('screencapture', ['-x', '-R', `${r.x},${r.y},${r.w},${r.h}`, o.Out]);
+      } catch (e) {
+        // Retry once after re-activating window and refreshing bounds
+        const r2 = getMacRect(true);
+        run('screencapture', ['-x', '-R', `${r2.x},${r2.y},${r2.w},${r2.h}`, o.Out]);
+        return `${r2.w},${r2.h}`;
+      }
       return `${r.w},${r.h}`;
     case 'scrolldown':
-      keyScroll(r, Number(o.Amount), -1); return '';
+      keyScroll(r, Number(o.Amount), -1);
+      return '';
     case 'scrollup':
-      keyScroll(r, Number(o.Amount), 1); return '';
+      keyScroll(r, Number(o.Amount), 1);
+      return '';
     case 'click':
-      run(CLICLICK, [`c:${o.X},${o.Y}`]); return '';
+      cursorCentered = false;
+      run(CLICLICK, [`c:${Math.round(o.X)},${Math.round(o.Y)}`]);
+      return '';
     case 'hoverclick': {
-      const x = Number(o.X), y = Number(o.Y);
-      // move over the banner first so ">" appears, then move onto it and click
-      run(CLICLICK, [`m:${x - 80},${y}`, 'w:400', `m:${x - 5},${y}`, 'w:100',
-        `m:${x},${y}`, 'w:400', `c:${x},${y}`]);
+      cursorCentered = false;
+      const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
+      // Move near the target first so hover arrows/buttons appear, then click
+      run(CLICLICK, [`m:${x - 80},${y}`, 'w:220', `m:${x - 5},${y}`, 'w:60',
+        `m:${x},${y}`, 'w:220', `c:${x},${y}`]);
       return '';
     }
     case 'key':
-      run(CLICLICK, ['kp:arrow-right']); return '';
+      run(CLICLICK, ['kp:arrow-right']);
+      return '';
   }
   throw new Error('Unknown action: ' + action);
 }
 
 function winPs(action, o) {
+  if (action === 'hasdialog') return 'no';
+  if (action === 'dismiss' || action === 'back' || action === 'key') return '';
   if (action === 'hoverclick') action = 'click';
-  if (action === 'key') return '';
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', path.join(__dirname, 'win.ps1'),
     '-Action', action, '-Proc', WIN_PROC];

@@ -1,8 +1,7 @@
 // Automatic full-page screenshots of the Apple TV desktop app.
-// For each sidebar page: all showcase slides first, then their detail pages.
+// For each sidebar page: all showcase slides first (warm-loaded once), then detail pages.
 import fs from 'fs';
 import path from 'path';
-import { spawnSync } from 'child_process';
 import sharp from 'sharp';
 import readline from 'readline/promises';
 import { fileURLToPath } from 'url';
@@ -12,7 +11,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TMP = path.join(__dirname, 'tmp');
 const ROOT = path.join(__dirname, 'AppleTvApp');
 const CONFIG_FILE = path.join(__dirname, 'config.json');
-for (const d of [TMP, ROOT]) fs.mkdirSync(d, { recursive: true });
 
 // ===================== CONFIG =====================
 const IS_MAC = process.platform === 'darwin';
@@ -20,36 +18,65 @@ const CFG = {
   crop: IS_MAC
     ? { left: 280, top: 36, right: 18, bottom: 30 }
     : { left: 280, top: 34, right: 12, bottom: 30 },
-  scrollClicks: 3,
-  slideThreshold: 3,
-  settleMs: 700,
-  maxSteps: 80,
-  pageLoadMs: 1500,
-  popupMs: 1500,
-  popupThreshold: 4,
-  warmWaitMs: 1500,
-  maxSlides: 30,
-  sameThreshold: 8,
-  pageThreshold: 6,
-  matchThreshold: 15,
-  slideMs: 900,
-  heroFrac: 0.45,
+  scrollStepFrac: 0.50,      // keep ~50% overlap between stitched frames
+  warmScrollAmount: 18,      // faster big jumps during single warm-up pass
+  warmStepMs: 300,           // wait after each warm-up jump
+  warmWaitMs: 1500,          // wait at bottom after warm-up pass
+  warmMaxSteps: 220,         // safety limit for warm-up scroll
+  settleMs: 550,             // wait after each capture scroll step
+  loadRetryMs: 550,          // wait between retries when images are still loading
+  maxLoadRetries: 8,         // max retries per frame when blank/placeholder detected
+  blankRunLimit: 0.35,       // flat vertical run share treated as unloaded
+  placeholderLimit: 0.25,    // flat mid-tone cell share treated as unloaded cards
+  bottomWaitMs: 1100,        // patience wait when scroll hits possible bottom
+  bottomRetries: 2,          // extra lazy-load checks before declaring true bottom
+  maxSteps: 180,             // safety limit for capture scroll steps
+  slideThreshold: 3,         // min hero diff to confirm slide changed
+  pageLoadMs: 1400,          // wait after clicking sidebar / opening detail page
+  popupMs: 1200,             // wait after clicking popup trigger
+  popupThreshold: 4,         // min diff to confirm popup opened / closed
+  maxSlides: 30,             // safety cap on carousel slides
+  sameThreshold: 8,          // fallback whole-screen same-page threshold
+  pageThreshold: 7,          // below-banner same-page threshold
+  matchThreshold: 15,        // hero match threshold for identifying a slide
+  slideMs: 850,              // wait after clicking carousel right arrow
+  heroFrac: 0.45,            // top fraction of viewport used for hero matching
+  trimPx: 6,                 // trim pixels at bottom edge between stitched frames
   jpgQuality: 95,
-  maxJpgHeight: 65000,
+  maxJpgHeight: 65000,       // JPEG format max dimension is 65500px
+  framePngLevel: 1,          // fast lossless temp PNG compression (0-9)
 };
 
+// copyFromAppleTvShowcase1: Home detail 1 is a copy of Apple TV Showcase 1
 // trialFirst: detail 1 = click Free Trial button, screenshot pop-up, Cancel
-// allPopup:   every detail = click banner, screenshot pop-up, Cancel
-const PAGES = [
+// allPopup:   every detail = click middle of banner, screenshot pop-up, Cancel
+export const PAGES = [
   { key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home', skipFirst: true },
-  { key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV', trialFirst: true },
-  { key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS', trialFirst: true },
-  { key: 'store', slug: 'store', label: 'Store', folder: 'Store', allPopup: true,
-    settleMs: 1200, warmWaitMs: 5000, maxSteps: 150 },
+  {
+    key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV',
+    trialFirst: true, copyShowcase1ToHome: true,
+  },
+  {
+    key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS',
+    trialFirst: true, warmWaitMs: 2500, maxSteps: 200, warmMaxSteps: 260,
+    bottomRetries: 3,
+  },
+  {
+    key: 'store', slug: 'store', label: 'Store', folder: 'Store',
+    allPopup: true, settleMs: 900, warmWaitMs: 3500,
+    maxSteps: 300, warmMaxSteps: 360, bottomWaitMs: 1500, bottomRetries: 3,
+  },
 ];
 // ==================================================
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+let tmpSeq = 0;
+function tmpFile(tag, ext = 'png') {
+  return path.join(TMP, `${tag}_${++tmpSeq}.${ext}`);
+}
+function safeUnlink(f) {
+  try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch { /* ignore */ }
+}
 
 function today() {
   const d = new Date();
@@ -62,203 +89,572 @@ function getRect() {
   return { L, T, W, H };
 }
 
+// ---------- scroll state ----------
 let scrolled = 0;
-function toTop() {
-  ps('scrollup', { Amount: Math.max(80, scrolled + 40) });
+let knownTop = false;
+let cachedPxPerClick = 0;
+let cachedViewportH = 0;
+
+function scrollDown(amount) {
+  const n = Math.max(1, Math.round(amount));
+  ps('scrolldown', { Amount: n });
+  scrolled += n;
+  knownTop = false;
+}
+
+function scrollUpRaw(amount) {
+  const n = Math.max(1, Math.round(amount));
+  ps('scrollup', { Amount: n });
+  scrolled = Math.max(0, scrolled - n);
+}
+
+function toTop(force = false) {
+  if (knownTop && !force) return;
+  const amount = scrolled > 0
+    ? Math.max(40, Math.ceil(scrolled * 1.35) + 30)
+    : 80;
+  ps('scrollup', { Amount: amount });
   scrolled = 0;
+  knownTop = true;
 }
 
-// ---------- screenshot and image helpers ----------
-async function shot(file, cropIt = true) {
-  const raw = file + '.raw.png';
-  const size = ps('capture', { Out: raw });
-  if (!fs.existsSync(raw)) throw new Error('Capture file was not created. Check permissions or the Apple TV window.');
-  const pw = parseInt(size.split(',')[0], 10);
-  const norm = file + '.norm.png';
-  await sharp(raw).resize({ width: pw }).toFile(norm);
-  fs.unlinkSync(raw);
-  if (!cropIt) { fs.renameSync(norm, file); return; }
-  const meta = await sharp(norm).metadata();
-  const c = CFG.crop;
-  await sharp(norm).extract({
-    left: c.left, top: c.top,
-    width: meta.width - c.left - c.right,
-    height: meta.height - c.top - c.bottom,
-  }).toFile(file);
-  fs.unlinkSync(norm);
+// Scrolls back to top and verifies visually that scrolling stopped (handles very long / expanded pages)
+async function toTopVerified(force = false) {
+  if (knownTop && !force) return;
+  toTop(true);
+  await sleep(300);
+  let prev = await peek('vtop0');
+  for (let t = 1; t <= 5; t++) {
+    scrollUpRaw(40);
+    await sleep(220);
+    const cur = await peek(`vtop${t}`);
+    if (meanDiff(prev, cur) < 1.2) {
+      scrolled = 0;
+      knownTop = true;
+      return;
+    }
+    prev = cur;
+  }
+  scrolled = 0;
+  knownTop = true;
 }
 
-async function grey(file) {
-  const { data, info } = await sharp(file).greyscale().raw().toBuffer({ resolveWithObject: true });
+// ---------- fast in-memory image helpers ----------
+async function toGrey(bufOrSharp) {
+  const inst = Buffer.isBuffer(bufOrSharp) ? sharp(bufOrSharp) : bufOrSharp.clone();
+  const { data, info } = await inst.greyscale().raw().toBuffer({ resolveWithObject: true });
   return { data, w: info.width, h: info.height };
 }
 
-function heroRegion(g) {
+async function cropAndNormalize(rawBuf, pw, cropIt = true) {
+  const rawMeta = await sharp(rawBuf).metadata();
+  const scale = rawMeta.width / pw;
+  let pipeline = sharp(rawBuf);
+  let w, h;
+  if (cropIt) {
+    const c = CFG.crop;
+    const sx = Math.max(0, Math.round(c.left * scale));
+    const sy = Math.max(0, Math.round(c.top * scale));
+    const sw = Math.min(rawMeta.width - sx, Math.round((pw - c.left - c.right) * scale));
+    const sh = Math.min(rawMeta.height - sy, Math.round(rawMeta.height - sy - Math.round(c.bottom * scale)));
+    w = pw - c.left - c.right;
+    h = Math.round(sh / scale);
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0) {
+      throw new Error(`Invalid crop dimensions (${w}x${h}) for window ${pw}x${Math.round(rawMeta.height / scale)}. Run calib.`);
+    }
+    pipeline = pipeline.extract({ left: sx, top: sy, width: sw, height: sh });
+  } else {
+    w = pw;
+    h = Math.round(rawMeta.height / scale);
+  }
+  if (rawMeta.width !== pw) {
+    pipeline = pipeline.resize({ width: w, height: h, fit: 'fill' });
+  }
+  return { pipeline, w, h };
+}
+
+// Captures the Apple TV window once, normalizes to logical width, crops in RAM,
+// optionally saves a fast lossless PNG to `outFile`, and returns { g, w, h }.
+async function captureFrame(outFile = null, cropIt = true) {
+  const rawPath = tmpFile('raw');
+  try {
+    const size = ps('capture', { Out: rawPath });
+    if (!fs.existsSync(rawPath)) {
+      throw new Error('Capture file was not created. Check Screen Recording permissions or the Apple TV window.');
+    }
+    const pw = parseInt(size.split(',')[0], 10);
+    if (!Number.isFinite(pw) || pw <= 0) {
+      throw new Error(`Invalid captured window width: ${size}`);
+    }
+
+    const rawBuf = fs.readFileSync(rawPath);
+    const { pipeline, w, h } = await cropAndNormalize(rawBuf, pw, cropIt);
+    const workBuf = await pipeline
+      .png({ compressionLevel: CFG.framePngLevel })
+      .toBuffer();
+
+    if (outFile) fs.writeFileSync(outFile, workBuf);
+    const g = await toGrey(workBuf);
+    return { g, w, h };
+  } finally {
+    safeUnlink(rawPath);
+  }
+}
+
+// Fast greyscale-only capture (never writes cropped PNG to disk)
+async function peek(_tag) {
+  const rawPath = tmpFile('peek');
+  try {
+    const size = ps('capture', { Out: rawPath });
+    if (!fs.existsSync(rawPath)) {
+      throw new Error('Capture file was not created. Check Screen Recording permissions or the Apple TV window.');
+    }
+    const pw = parseInt(size.split(',')[0], 10);
+    if (!Number.isFinite(pw) || pw <= 0) {
+      throw new Error(`Invalid captured window width: ${size}`);
+    }
+    const rawBuf = fs.readFileSync(rawPath);
+    const { pipeline } = await cropAndNormalize(rawBuf, pw, true);
+    const { data, info } = await pipeline
+      .greyscale()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    return { data, w: info.width, h: info.height };
+  } finally {
+    safeUnlink(rawPath);
+  }
+}
+
+// Compatibility helper for calib / debug dumps
+async function shot(file, cropIt = true) {
+  return captureFrame(file, cropIt);
+}
+
+export function heroRegion(g) {
   const rows = Math.min(Math.floor(g.h * CFG.heroFrac), Math.floor(g.w * 0.45));
   return { data: g.data.subarray(0, rows * g.w), w: g.w, h: rows };
 }
 
-function meanDiff(A, B) {
-  if (A.w !== B.w || A.h !== B.h) return 999;
+export function meanDiff(A, B) {
+  if (!A || !B || A.w !== B.w || A.h !== B.h) return 999;
   let sum = 0, n = 0;
-  for (let i = 0; i < A.data.length; i += 7) { sum += Math.abs(A.data[i] - B.data[i]); n++; }
-  return sum / n;
-}
-
-function findShift(P, C) {
-  const { w, h } = P;
-  let best = -1, bestScore = Infinity;
-  for (let s = 4; s <= h - 80; s++) {
-    let sum = 0, n = 0;
-    for (let y = 0; y < h - s; y += 3) {
-      const pr = (y + s) * w, cr = y * w;
-      for (let x = 0; x < w; x += 6) { sum += Math.abs(P.data[pr + x] - C.data[cr + x]); n++; }
-    }
-    const score = sum / n;
-    if (score < bestScore) { bestScore = score; best = s; }
+  for (let i = 0; i < A.data.length; i += 7) {
+    sum += Math.abs(A.data[i] - B.data[i]);
+    n++;
   }
-  return { shift: best, score: bestScore };
+  return n ? sum / n : 999;
 }
 
-// share of the screen height covered by the longest plain-colour block (image not loaded yet)
-function blankShare(g) {
+// Coarse-to-fine vertical shift detection:
+// returns shift `s` where P[y + s, x] ~= C[y, x] (page scrolled DOWN by `s` px).
+// If multiple shifts have almost identical flat score (e.g. pure white/black gap),
+// prefers the shift closest to `expectedShift` so plain bands never cause false stops.
+export function findShift(P, C, expectedShift = 0) {
+  const { w, h } = P;
+  if (!C || C.w !== w || C.h !== h) return { shift: -1, score: Infinity };
+
+  const minS = 4;
+  const maxS = Math.max(minS, h - 80);
+  const yStart = 12; // skip slight top-edge chrome artifacts
+  const xStart = Math.floor(w * 0.05);
+  const xEnd = Math.floor(w * 0.95);
+
+  const scoreAt = (s, yStep, xStep) => {
+    let sum = 0, n = 0;
+    const yEnd = h - s - 12;
+    if (yEnd <= yStart) return Infinity;
+    for (let y = yStart; y < yEnd; y += yStep) {
+      const pr = (y + s) * w;
+      const cr = y * w;
+      for (let x = xStart; x < xEnd; x += xStep) {
+        sum += Math.abs(P.data[pr + x] - C.data[cr + x]);
+        n++;
+      }
+    }
+    return n > 0 ? sum / n : Infinity;
+  };
+
+  // Pass 1: coarse search (fast)
+  const candidates = [];
+  let coarseBest = Infinity;
+  for (let s = minS; s <= maxS; s += 4) {
+    const score = scoreAt(s, 8, 12);
+    candidates.push({ s, score });
+    if (score < coarseBest) coarseBest = score;
+  }
+
+  // Keep shifts near coarseBest so flat ties are evaluated against expectedShift
+  const nearBest = candidates.filter(c => c.score <= coarseBest + 0.6);
+  let pick = nearBest[0] || { s: minS, score: coarseBest };
+  if (nearBest.length > 1 && expectedShift > 0) {
+    let bestDist = Infinity;
+    for (const c of nearBest) {
+      const dist = Math.abs(c.s - expectedShift);
+      if (dist < bestDist) { bestDist = dist; pick = c; }
+    }
+  }
+
+  // Pass 2: fine 1px refinement around the chosen coarse shift
+  const lo = Math.max(minS, pick.s - 6);
+  const hi = Math.min(maxS, pick.s + 6);
+  let bestS = pick.s;
+  let bestScore = Infinity;
+  const fine = [];
+  for (let s = lo; s <= hi; s++) {
+    const score = scoreAt(s, 2, 4);
+    fine.push({ s, score });
+    if (score < bestScore) { bestScore = score; bestS = s; }
+  }
+
+  if (expectedShift > 0) {
+    const fineNear = fine.filter(f => f.score <= bestScore + 0.2);
+    if (fineNear.length > 1) {
+      let bestDist = Infinity;
+      for (const f of fineNear) {
+        const dist = Math.abs(f.s - expectedShift);
+        if (dist < bestDist) { bestDist = dist; bestS = f.s; bestScore = f.score; }
+      }
+    }
+  }
+
+  return { shift: bestS, score: bestScore };
+}
+
+// Longest vertical run of horizontally-uniform rows (empty/blank area not loaded yet)
+export function blankRunShare(g) {
+  const xStart = Math.floor(g.w * 0.1);
+  const xEnd = Math.floor(g.w * 0.9);
   let run = 0, best = 0;
   for (let y = 0; y < g.h; y += 2) {
     let min = 255, max = 0;
-    for (let x = 0; x < g.w; x += 8) {
-      const v = g.data[y * g.w + x];
+    const row = y * g.w;
+    for (let x = xStart; x < xEnd; x += 8) {
+      const v = g.data[row + x];
       if (v < min) min = v;
       if (v > max) max = v;
     }
-    if (max - min < 6) { run += 2; if (run > best) best = run; } else run = 0;
+    if (max - min < 5) {
+      run += 2;
+      if (run > best) best = run;
+    } else {
+      run = 0;
+    }
   }
   return best / g.h;
 }
 
-// screenshot that waits until images are loaded and the screen has stopped changing
-async function shotLoaded(file) {
-  let g;
-  for (let t = 1; t <= 10; t++) {
-    await shot(file);
-    g = await grey(file);
-    if (blankShare(g) >= 0.2) {
-      console.log(`    images still loading (${t})`);
-      await sleep(900);
-      continue;
+// Share of grid cells that are flat mid-tone rectangles (unloaded Apple TV skeleton cards)
+export function placeholderCellShare(g) {
+  const cols = 12, rows = 8;
+  const cw = Math.max(1, Math.floor(g.w / cols));
+  const ch = Math.max(1, Math.floor(g.h / rows));
+  let flatMid = 0, total = 0;
+
+  for (let r = 0; r < rows; r++) {
+    const y0 = r * ch + Math.floor(ch * 0.15);
+    const y1 = r * ch + Math.floor(ch * 0.85);
+    for (let c = 0; c < cols; c++) {
+      const x0 = c * cw + Math.floor(cw * 0.15);
+      const x1 = c * cw + Math.floor(cw * 0.85);
+      let min = 255, max = 0, sum = 0, n = 0;
+      for (let y = y0; y < y1; y += 4) {
+        const row = y * g.w;
+        for (let x = x0; x < x1; x += 6) {
+          const v = g.data[row + x];
+          if (v < min) min = v;
+          if (v > max) max = v;
+          sum += v;
+          n++;
+        }
+      }
+      if (n === 0) continue;
+      const mean = sum / n;
+      total++;
+      // Flat mid-grey / dark-grey card placeholder (excludes pure white/black page background)
+      if ((max - min) < 4 && mean >= 14 && mean <= 245) flatMid++;
     }
-    await sleep(300);
-    const f2 = file + '.b.png';
-    await shot(f2);
-    const g2 = await grey(f2);
-    if (meanDiff(g, g2) < 1) { fs.unlinkSync(f2); return g2; }
-    fs.renameSync(f2, file);
+  }
+  return total ? flatMid / total : 0;
+}
+
+// Fast single-shot capture when already loaded; waits and retries only if
+// blank areas or unloaded placeholder cards are detected.
+async function shotLoaded(file, strict = false) {
+  let { g } = await captureFrame(file, true);
+  let blank = blankRunShare(g);
+  let placeholders = placeholderCellShare(g);
+  let needsWait = strict || blank >= CFG.blankRunLimit || placeholders >= CFG.placeholderLimit;
+
+  if (!needsWait) return g;
+
+  let stableCount = 0;
+  for (let t = 1; t <= CFG.maxLoadRetries; t++) {
+    const reason = blank >= CFG.blankRunLimit ? 'blank area' : (placeholders >= CFG.placeholderLimit ? 'loading cards' : 'settling');
+    if (t === 1 || t % 2 === 0) console.log(`    waiting for page (${reason}, ${t})`);
+    await sleep(CFG.loadRetryMs);
+
+    const nextFile = file + '.next.png';
+    const { g: g2 } = await captureFrame(nextFile, true);
+    const diff = meanDiff(g, g2);
+    const blank2 = blankRunShare(g2);
+    const ph2 = placeholderCellShare(g2);
+
+    safeUnlink(file);
+    fs.renameSync(nextFile, file);
     g = g2;
+    blank = blank2;
+    placeholders = ph2;
+
+    const clean = blank < CFG.blankRunLimit && placeholders < CFG.placeholderLimit;
+    if (clean && diff < 1.0) return g;
+    if (diff < 0.8) {
+      stableCount++;
+      // If screen hasn't changed at all for 2 checks after retrying, stop waiting (e.g. valid solid dark banner/footer)
+      if (stableCount >= 2 && blank < 0.85) return g;
+    } else {
+      stableCount = 0;
+    }
   }
   return g;
 }
 
-// scroll through the whole page once so every lazy image starts loading
+// Safe stitch geometry calculator: guarantees every extract stays within image bounds
+export function computeStitchPlan(frames, frameHeight, trimPx = CFG.trimPx) {
+  const plan = [];
+  let y = 0;
+  for (let k = 0; k < frames.length; k++) {
+    const isFirst = k === 0;
+    const isLast = k === frames.length - 1;
+    if (isFirst) {
+      const hh = isLast ? frameHeight : Math.max(1, frameHeight - trimPx);
+      plan.push({ file: frames[k].file, top: 0, height: hh, destY: y });
+      y += hh;
+      continue;
+    }
+    const shift = Math.max(1, Math.round(frames[k].shift));
+    const top = Math.max(0, frameHeight - shift - trimPx);
+    const maxAllowed = isLast ? (frameHeight - top) : Math.max(0, frameHeight - top - trimPx);
+    const hh = isLast ? (frameHeight - top) : Math.min(shift, maxAllowed);
+    if (hh <= 0) continue;
+    plan.push({ file: frames[k].file, top, height: hh, destY: y });
+    y += hh;
+  }
+  return { plan, totalHeight: y };
+}
+
+// ---------- warm-up (runs ONCE per area before Showcase 1) ----------
 async function warmUp(page) {
-  toTop();
-  await sleep(600);
+  await toTopVerified(true);
+  await sleep(300);
+
   let last = await peek('warm0');
-  let same = 0;
-  for (let i = 1; i <= (page.maxSteps || CFG.maxSteps) && same < 2; i++) {
-    ps('scrolldown', { Amount: 10 });
-    scrolled += 10;
-    await sleep(450);
+  const maxWarm = page.warmMaxSteps || CFG.warmMaxSteps;
+  const bottomRetries = page.bottomRetries || CFG.bottomRetries;
+  const bottomWaitMs = page.bottomWaitMs || CFG.bottomWaitMs;
+  let stalled = 0;
+
+  for (let i = 1; i <= maxWarm; i++) {
+    scrollDown(CFG.warmScrollAmount);
+    await sleep(CFG.warmStepMs);
     const g = await peek('warm');
-    same = meanDiff(last, g) < 1.5 ? same + 1 : 0;
+    if (meanDiff(last, g) < 1.2) {
+      stalled++;
+      if (stalled >= bottomRetries) break;
+      // Wait for lazy-loaded rows at bottom before deciding we reached the end
+      await sleep(bottomWaitMs);
+      const g2 = await peek('warm_retry');
+      if (meanDiff(last, g2) >= 1.2) {
+        stalled = 0;
+        last = g2;
+        continue;
+      }
+      last = g2;
+      continue;
+    }
+    stalled = 0;
     last = g;
   }
+
   await sleep(page.warmWaitMs || CFG.warmWaitMs);
-  toTop();
+  await toTopVerified(true);
 }
 
 // ---------- full-page capture ----------
 async function capturePage(name, outFile, page, warm = true) {
   const settleMs = page.settleMs || CFG.settleMs;
-  if (warm) await warmUp(page);
-  else toTop();
+  const maxSteps = page.maxSteps || CFG.maxSteps;
+  const bottomRetries = page.bottomRetries || CFG.bottomRetries;
+  const bottomWaitMs = page.bottomWaitMs || CFG.bottomWaitMs;
+
+  if (warm) {
+    console.log('    pre-loading full page once...');
+    await warmUp(page);
+  } else {
+    toTop();
+  }
   await sleep(settleMs);
 
-  let prev = path.join(TMP, `${name}_0.png`);
-  await shotLoaded(prev);
-  const frames = [{ file: prev, shift: 0 }];
-  let clicks = 1, calibrated = false;
+  const frames = [];
+  let firstFrame = null;
 
-  for (let i = 1; i <= (page.maxSteps || CFG.maxSteps); i++) {
-    ps('scrolldown', { Amount: clicks });
-    scrolled += clicks;
-    await sleep(settleMs);
-    const cur = path.join(TMP, `${name}_${i}.png`);
-    const P = await grey(prev);
-    let C = await shotLoaded(cur);
+  try {
+    const prevFile = tmpFile(`${name}_0`);
+    let P = await shotLoaded(prevFile, true);
+    firstFrame = P;
+    frames.push({ file: prevFile, shift: 0 });
 
-    if (meanDiff(P, C) < 1.5) {
-      await sleep(1500);
-      C = await shotLoaded(cur);
-      if (meanDiff(P, C) < 1.5) { fs.unlinkSync(cur); break; }
-    }
-    const { shift } = findShift(P, C);
-    if (calibrated && shift < 12) { fs.existsSync(cur) && fs.unlinkSync(cur); break; }
-    if (!calibrated) {
+    const targetShift = Math.round(P.h * CFG.scrollStepFrac);
+    const maxSafeShift = Math.round(P.h * 0.85);
+    let clicks = 2;
+    let calibrated = false;
+    let lastShift = 0;
+
+    // Reuse calibrated scroll rate across pages of the same window height
+    if (cachedPxPerClick > 0 && cachedViewportH === P.h) {
+      clicks = Math.max(1, Math.floor(targetShift / cachedPxPerClick));
       calibrated = true;
-      if (shift >= 5) clicks = Math.max(1, Math.floor((0.6 * P.h) / (shift / clicks)));
-      else clicks = CFG.scrollClicks;
+      lastShift = Math.round(clicks * cachedPxPerClick);
     }
-    frames.push({ file: cur, shift });
-    prev = cur;
-    console.log(`    step ${i} ok (shift ${shift}px)`);
-  }
 
-  // stitch: first frame whole, then only the new part of each next frame
-  const meta = await sharp(frames[0].file).metadata();
-  const w = meta.width, h = meta.height, TRIM = 6;
-  const comps = [];
-  let y = 0;
-  const firstH = frames.length > 1 ? h - TRIM : h;
-  comps.push({ input: await sharp(frames[0].file).extract({ left: 0, top: 0, width: w, height: firstH }).toBuffer(), left: 0, top: 0 });
-  y += firstH;
-  for (let k = 1; k < frames.length; k++) {
-    const f = frames[k];
-    const isLast = k === frames.length - 1;
-    const top = Math.max(0, h - f.shift - TRIM);
-    const hh = isLast ? h - top : f.shift;
-    comps.push({ input: await sharp(f.file).extract({ left: 0, top, width: w, height: hh }).toBuffer(), left: 0, top: y });
-    y += hh;
-  }
+    let step = 0;
+    let stopReason = 'maxSteps';
 
-  const pngBuf = await sharp({ create: { width: w, height: y, channels: 3, background: '#000' } })
-    .composite(comps).png().toBuffer();
-  let img = sharp(pngBuf);
-  if (y > CFG.maxJpgHeight) {
-    console.log(`    (page is ${y}px tall, scaling down to ${CFG.maxJpgHeight}px for JPG)`);
-    img = sharp(await img.resize({ height: CFG.maxJpgHeight }).png().toBuffer());
-  }
-  await img.jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
+    for (let i = 1; i <= maxSteps; i++) {
+      scrollDown(clicks);
+      await sleep(settleMs);
 
-  for (const f of frames) fs.existsSync(f.file) && fs.unlinkSync(f.file);
-  console.log(`    SAVED: ${path.relative(__dirname, outFile)} (${w} x ${y})`);
+      const curFile = tmpFile(`${name}_${i}`);
+      let C = await shotLoaded(curFile, false);
+      let diff = meanDiff(P, C);
+
+      // Patience checks when hitting possible bottom (handles slow lazy-load expansion)
+      if (diff < 1.2) {
+        let moved = false;
+        for (let r = 1; r <= bottomRetries; r++) {
+          await sleep(bottomWaitMs);
+          // Small scroll poke in case inertial scroll stalled or lazy content expanded below
+          scrollDown(Math.max(2, Math.round(clicks * 0.5)));
+          await sleep(450);
+          safeUnlink(curFile);
+          C = await shotLoaded(curFile, false);
+          diff = meanDiff(P, C);
+          if (diff >= 1.2) { moved = true; break; }
+        }
+        if (!moved) {
+          safeUnlink(curFile);
+          stopReason = 'bottom';
+          break;
+        }
+      }
+
+      const expected = calibrated ? (lastShift || targetShift) : 0;
+      const { shift, score } = findShift(P, C, expected);
+
+      if (calibrated && shift < 12) {
+        // Confirm it's genuinely the bottom and not a flat gap or stalled lazy load
+        let confirmed = false;
+        for (let r = 1; r <= bottomRetries; r++) {
+          await sleep(bottomWaitMs);
+          scrollDown(Math.max(2, Math.round(clicks * 0.5)));
+          await sleep(450);
+          safeUnlink(curFile);
+          C = await shotLoaded(curFile, false);
+          const check = findShift(P, C, expected);
+          if (check.shift >= 12) {
+            confirmed = true;
+            frames.push({ file: curFile, shift: check.shift });
+            P = C;
+            lastShift = check.shift;
+            step = i;
+            console.log(`    step ${i} ok (shift ${check.shift}px, lazy resumed)`);
+            break;
+          }
+        }
+        if (!confirmed) {
+          safeUnlink(curFile);
+          stopReason = 'bottom';
+          break;
+        }
+        continue;
+      }
+
+      // First-time calibration (shared across remaining pages of same height)
+      if (!calibrated) {
+        if (shift >= 8) {
+          cachedPxPerClick = shift / clicks;
+          cachedViewportH = P.h;
+          clicks = Math.max(1, Math.floor(targetShift / cachedPxPerClick));
+          calibrated = true;
+        } else {
+          clicks = 3;
+          calibrated = true;
+        }
+      } else if (shift > maxSafeShift && clicks > 1) {
+        // Keep overlap healthy if scroll accelerated on a section
+        const pxPer = shift / clicks;
+        cachedPxPerClick = pxPer;
+        clicks = Math.max(1, Math.floor(targetShift / pxPer));
+      }
+
+      frames.push({ file: curFile, shift });
+      P = C;
+      lastShift = shift;
+      step = i;
+      console.log(`    step ${i} ok (shift ${shift}px, err ${score.toFixed(1)})`);
+    }
+
+    if (stopReason === 'maxSteps') {
+      console.log(`    WARNING: reached maxSteps (${maxSteps}) before detecting bottom.`);
+    }
+
+    // Stitch directly to JPEG (no intermediate full-page PNG buffer)
+    const meta = await sharp(frames[0].file).metadata();
+    const w = meta.width;
+    const h = meta.height;
+    const { plan, totalHeight } = computeStitchPlan(frames, h, CFG.trimPx);
+
+    const comps = [];
+    for (const seg of plan) {
+      const buf = await sharp(seg.file)
+        .extract({ left: 0, top: seg.top, width: w, height: seg.height })
+        .png({ compressionLevel: 0 })
+        .toBuffer();
+      comps.push({ input: buf, left: 0, top: seg.destY });
+      safeUnlink(seg.file);
+    }
+
+    let pipeline = sharp({
+      create: { width: w, height: totalHeight, channels: 3, background: '#000' },
+      limitInputPixels: false,
+    }).composite(comps);
+
+    if (totalHeight > CFG.maxJpgHeight) {
+      console.log(`    (page is ${totalHeight}px tall, scaling down to ${CFG.maxJpgHeight}px for JPG)`);
+      const scaledBuf = await pipeline.png({ compressionLevel: 1 }).toBuffer();
+      pipeline = sharp(scaledBuf, { limitInputPixels: false }).resize({ height: CFG.maxJpgHeight });
+    }
+
+    await pipeline
+      .jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' })
+      .toFile(outFile);
+
+    console.log(`    SAVED: ${path.relative(__dirname, outFile)} (${w} x ${totalHeight}, ${step + 1} frames)`);
+    return firstFrame;
+  } finally {
+    for (const f of frames) safeUnlink(f.file);
+  }
 }
 
 // ---------- navigation helpers ----------
-async function peek(tag) {
-  const f = path.join(TMP, `top_${tag}.png`);
-  await shot(f);
-  const g = await grey(f);
-  fs.unlinkSync(f);
-  return g;
-}
-
-async function grabScreen(tag) {
-  toTop();
+async function grabScreen(tag, verify = false) {
+  if (verify) await toTopVerified(false);
+  else toTop();
   await sleep(CFG.settleMs);
   return peek(tag);
 }
 
 async function grabTop(tag) {
-  return heroRegion(await grabScreen(tag));
+  return heroRegion(await grabScreen(tag, false));
 }
 
 function belowBanner(g) {
@@ -287,14 +683,14 @@ function isBlank(g) {
 }
 
 async function waitForContent() {
-  const f = path.join(TMP, 'wait.png');
   for (let t = 1; t <= 20; t++) {
-    await shot(f);
-    const blank = isBlank(await grey(f));
-    fs.unlinkSync(f);
-    if (!blank) { await sleep(400); return true; }
+    const g = await peek('wait');
+    if (!isBlank(g)) {
+      await sleep(350);
+      return true;
+    }
     console.log(`    waiting for the page to load (${t})`);
-    await sleep(700);
+    await sleep(600);
   }
   return false;
 }
@@ -306,63 +702,74 @@ function clickAt(pos, method = 'click') {
 
 async function openPage(cfgPage) {
   clickAt(cfgPage.sidebar);
+  knownTop = false;
+  scrolled = 0;
   await sleep(CFG.pageLoadMs);
 }
 
 function pressBack() {
-  if (IS_MAC) spawnSync('osascript', ['-e', 'tell application "System Events" to keystroke "[" using command down']);
+  ps('back');
+  knownTop = false;
+  scrolled = 0;
 }
 
 function hasDialog() {
   try { return ps('hasdialog') === 'yes'; } catch { return false; }
 }
 
-// close an unexpected pop-up with Cancel (never Confirm)
+// close an unexpected native pop-up with Cancel or Escape (never Confirm)
 async function closeDialog() {
   if (!hasDialog()) return false;
   ps('dismiss');
-  await sleep(800);
-  if (hasDialog()) { ps('dismiss'); await sleep(800); }
+  await sleep(700);
+  if (hasDialog()) {
+    ps('dismiss');
+    await sleep(700);
+  }
   return true;
 }
 
 // open a pop-up, save its screenshot, then press Cancel
 async function capturePopup(c, pos, outFile) {
-  const before = await grabScreen('popup_before');
+  const before = await grabScreen('popup_before', false);
   clickAt(pos, 'hoverclick');
   await sleep(CFG.popupMs);
 
-  const file = path.join(TMP, 'popup.png');
-  await shot(file);
-  let g = await grey(file);
-  for (let t = 0; t < 5; t++) {
-    await sleep(500);
-    await shot(file);
-    const g2 = await grey(file);
-    const still = meanDiff(g, g2) < 1;
-    g = g2;
-    if (still) break;
-  }
+  const file = tmpFile('popup');
+  try {
+    let { g } = await captureFrame(file, true);
+    for (let t = 0; t < 5; t++) {
+      await sleep(400);
+      const nextFile = tmpFile('popup_next');
+      const { g: g2 } = await captureFrame(nextFile, true);
+      const still = meanDiff(g, g2) < 1;
+      safeUnlink(file);
+      fs.renameSync(nextFile, file);
+      g = g2;
+      if (still) break;
+    }
 
-  const opened = meanDiff(before, g) >= CFG.popupThreshold;
-  if (opened) {
-    await sharp(file).jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
-    console.log(`    SAVED: ${path.relative(__dirname, outFile)}`);
+    const opened = meanDiff(before, g) >= CFG.popupThreshold;
+    if (opened) {
+      await sharp(file).jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
+      console.log(`    SAVED: ${path.relative(__dirname, outFile)}`);
+    }
+    clickAt(c.cancel);
+    await sleep(900);
+    if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
+      throw new Error('Pop-up did not close. Press Cancel by hand, then run setup again.');
+    }
+    return opened;
+  } finally {
+    safeUnlink(file);
   }
-  clickAt(c.cancel);
-  await sleep(1000);
-  if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
-    throw new Error('Pop-up did not close. Press Cancel by hand, then run setup again.');
-  }
-  fs.unlinkSync(file);
-  return opened;
 }
 
 async function backToPage(c, ref) {
   await closeDialog();
   for (let t = 0; t < 3; t++) {
     await openPage(c);
-    if (samePage(ref, await grabScreen('back'))) return true;
+    if (samePage(ref, await grabScreen('back', false))) return true;
     pressBack();
     await sleep(CFG.pageLoadMs);
   }
@@ -372,7 +779,7 @@ async function backToPage(c, ref) {
 async function nextSlide(c, ref, before, tag) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     toTop();
-    await sleep(250);
+    await sleep(200);
     clickAt(c.next, 'hoverclick');
     await sleep(CFG.slideMs);
     const screen = await peek(`${tag}_${attempt}`);
@@ -402,7 +809,10 @@ async function goToSlide(c, ref, target, tag, total) {
 
 // go back to the sidebar page and show slide number k
 async function showSlide(c, ref, tops, k, total) {
-  if (!(await backToPage(c, ref))) { console.log('    Could not return to the main page.'); return null; }
+  if (!(await backToPage(c, ref))) {
+    console.log('    Could not return to the main page.');
+    return null;
+  }
   if (k !== 1) return goToSlide(c, ref, tops[k - 1], `db${k}`, total);
   const before = await grabTop(`db${k}`);
   if (total > 1 && meanDiff(tops[0], before) >= CFG.matchThreshold) {
@@ -410,6 +820,23 @@ async function showSlide(c, ref, tops, k, total) {
     return last && nextSlide(c, ref, last, `db${k}_first`);
   }
   return before;
+}
+
+function fileNameFor(region, slug, date, n, isDetail) {
+  return `${region}_appletvapp_desktop_${slug}_${date}_${n}${isDetail ? '_d' : ''}.jpg`;
+}
+
+function copyAppleTvShowcase1ToHome(region, date) {
+  const appleTv = PAGES.find(p => p.key === 'appletv');
+  const home = PAGES.find(p => p.key === 'home');
+  const src = path.join(ROOT, region, appleTv.folder, 'Showcase', fileNameFor(region, appleTv.slug, date, 1, false));
+  if (!fs.existsSync(src)) return false;
+  const homeDetailDir = path.join(ROOT, region, home.folder, 'Detail Pages');
+  fs.mkdirSync(homeDetailDir, { recursive: true });
+  const dst = path.join(homeDetailDir, fileNameFor(region, home.slug, date, 1, true));
+  fs.copyFileSync(src, dst);
+  console.log(`    COPIED Apple TV Showcase 1 -> ${path.relative(__dirname, dst)}`);
+  return true;
 }
 
 // ---------- setup: record all mouse positions once ----------
@@ -435,9 +862,11 @@ async function setup() {
 
     ps('refresh');
     clickAt(c.sidebar);
+    knownTop = false;
+    scrolled = 0;
     await sleep(CFG.pageLoadMs + 1000);
-    toTop();
-    await sleep(1000);
+    await toTopVerified(true);
+    await sleep(500);
 
     let a = await ask('2) Put the mouse on the RIGHT arrow of the top banner, then Enter (type n if none): ');
     if (a !== 'n') { c.next = record(); console.log('   saved', c.next); }
@@ -464,31 +893,51 @@ async function setup() {
 
 // ---------- one sidebar page: showcase + detail pages ----------
 async function doPage(region, date, page, c, detailOnly) {
-  const nameOf = (n, d, slug = page.slug) => `${region}_appletvapp_desktop_${slug}_${date}_${n}${d ? '_d' : ''}.jpg`;
+  const nameOf = (n, d, slug = page.slug) => fileNameFor(region, slug, date, n, d);
   const sDir = path.join(ROOT, region, page.folder, 'Showcase');
   const dDir = path.join(ROOT, region, page.folder, 'Detail Pages');
   fs.mkdirSync(sDir, { recursive: true });
   fs.mkdirSync(dDir, { recursive: true });
   console.log(`\n########## ${page.label} (${page.slug}) ##########`);
 
+  ps('refresh');
   await closeDialog();
   await openPage(c);
   const tops = [];
-  const ref = await grabScreen('start');
+  let ref = await grabScreen('start', true);
   let top = heroRegion(ref);
   let total = 0;
 
-  // Phase A: showcase slides (the page is pre-loaded only once, before slide 1)
+  // Phase A: showcase slides (warm-load ONCE before slide 1)
   for (let n = 1; n <= CFG.maxSlides; n++) {
+    console.log(`\n  Showcase ${n}`);
+    if (!detailOnly) {
+      const outFile = path.join(sDir, nameOf(n, false));
+      const capturedTopScreen = await capturePage(`${page.key}${n}`, outFile, page, n === 1);
+      // Sync ref & hero after warm-up so lazy-loaded shelves / auto-rotated slide 1 match what was saved
+      if (n === 1 && capturedTopScreen) {
+        ref = capturedTopScreen;
+        top = heroRegion(capturedTopScreen);
+      }
+      // Home Detail 1 is a copy of Apple TV Showcase 1
+      if (page.copyShowcase1ToHome && n === 1) {
+        copyAppleTvShowcase1ToHome(region, date);
+      }
+    }
+
     tops.push(top);
     total = n;
-    console.log(`\n  Showcase ${n}`);
-    if (!detailOnly) await capturePage(`${page.key}${n}`, path.join(sDir, nameOf(n, false)), page, n === 1);
 
-    if (!c.next) { console.log('  No right arrow saved in config.json.'); break; }
+    if (!c.next) {
+      console.log('  No right arrow saved in config.json.');
+      break;
+    }
 
     const t = await nextSlide(c, ref, top, `n${n}`);
-    if (!t) { console.log('  No new slide. Showcase done.'); break; }
+    if (!t) {
+      console.log('  No new slide. Showcase done.');
+      break;
+    }
     top = t;
 
     const idx = tops.findIndex(old => meanDiff(old, top) < CFG.matchThreshold);
@@ -496,7 +945,7 @@ async function doPage(region, date, page, c, detailOnly) {
       if (idx === 1 && n > 2) {
         total = n - 1;
         tops.pop();
-        if (!detailOnly) fs.rmSync(path.join(sDir, nameOf(n, false)), { force: true });
+        if (!detailOnly) safeUnlink(path.join(sDir, nameOf(n, false)));
       }
       console.log(`  Carousel looped back to slide #${idx + 1}. Showcase done.`);
       break;
@@ -508,35 +957,46 @@ async function doPage(region, date, page, c, detailOnly) {
   for (let k = 1; k <= total; k++) {
     console.log(`\n  Detail ${k}`);
     if (page.skipFirst && k === 1) {
-      console.log('    Skipped here. It is copied from Apple TV detail 1.');
+      if (!copyAppleTvShowcase1ToHome(region, date)) {
+        console.log('    Will be copied automatically from Apple TV Showcase 1 when Apple TV runs.');
+      }
       continue;
     }
     const outFile = path.join(dDir, nameOf(k, true));
     const trial = page.trialFirst && k === 1;
 
-    // pop-up details (Store: all, Apple TV and MLS: first one)
+    // pop-up details (Store: all slides; Apple TV and MLS: slide 1 Free Trial button)
     if (page.allPopup || trial) {
       const pos = trial ? c.trial : c.hero;
-      if (!pos || !c.cancel) { console.log('    Pop-up positions missing. Run setup again.'); continue; }
-      if (!(await showSlide(c, ref, tops, k, total))) { console.log(`    Could not find slide ${k}.`); continue; }
-      if (!(await capturePopup(c, pos, outFile))) { console.log('    Pop-up did not open.'); continue; }
-      if (page.key === 'appletv') {
-        const home = PAGES[0];
-        const homeDir = path.join(ROOT, region, home.folder, 'Detail Pages');
-        fs.mkdirSync(homeDir, { recursive: true });
-        fs.copyFileSync(outFile, path.join(homeDir, nameOf(1, true, home.slug)));
-        console.log('    Also saved as Home detail 1.');
+      if (!pos || !c.cancel) {
+        console.log('    Pop-up positions missing. Run setup again.');
+        continue;
+      }
+      if (!(await showSlide(c, ref, tops, k, total))) {
+        console.log(`    Could not find slide ${k}.`);
+        continue;
+      }
+      if (!(await capturePopup(c, pos, outFile))) {
+        console.log('    Pop-up did not open.');
       }
       continue;
     }
 
-    // normal detail pages
-    if (!c.hero) { console.log('    No banner spot recorded.'); continue; }
+    // normal full-page detail pages (single pass with smart image-load checking — no slow double scroll)
+    if (!c.hero) {
+      console.log('    No banner spot recorded.');
+      continue;
+    }
     let loaded = false, promo = false;
     for (let attempt = 1; attempt <= 2 && !loaded; attempt++) {
-      if (!(await showSlide(c, ref, tops, k, total))) { console.log(`    Could not find slide ${k}.`); break; }
+      if (!(await showSlide(c, ref, tops, k, total))) {
+        console.log(`    Could not find slide ${k}.`);
+        break;
+      }
 
       clickAt(c.hero, 'hoverclick');
+      knownTop = false;
+      scrolled = 0;
       await sleep(CFG.pageLoadMs);
 
       if (await closeDialog()) {
@@ -549,15 +1009,18 @@ async function doPage(region, date, page, c, detailOnly) {
         console.log(`    Page did not load (try ${attempt}). See tmp/detail_failed.png`);
         continue;
       }
-      if (samePage(ref, await grabScreen(`da${k}`))) {
+      if (samePage(ref, await grabScreen(`da${k}`, false))) {
         console.log('    Detail page did not open.');
         continue;
       }
       loaded = true;
     }
     if (promo) continue;
-    if (!loaded) { console.log(`    Skipping detail ${k}.`); continue; }
-    await capturePage(`${page.key}d${k}`, outFile, page);
+    if (!loaded) {
+      console.log(`    Skipping detail ${k}.`);
+      continue;
+    }
+    await capturePage(`${page.key}d${k}`, outFile, page, false);
   }
 }
 
@@ -565,8 +1028,14 @@ async function doPage(region, date, page, c, detailOnly) {
 async function auto() {
   const region = (process.argv[3] || '').toLowerCase();
   const only = (process.argv[4] || '').toLowerCase();
-  if (!region) { console.log('Usage: node index.js auto <region> [home|appletv|mls|store]\nExample: node index.js auto es'); return; }
-  if (!fs.existsSync(CONFIG_FILE)) { console.log('config.json not found. First run: node index.js setup'); return; }
+  if (!region) {
+    console.log('Usage: node index.js auto <region> [home|appletv|mls|store] [detail]\nExample: node index.js auto es');
+    return;
+  }
+  if (!fs.existsSync(CONFIG_FILE)) {
+    console.log('config.json not found. First run: node index.js setup');
+    return;
+  }
   const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
   const date = today();
   const detailOnly = (process.argv[5] || '').toLowerCase() === 'detail';
@@ -574,9 +1043,20 @@ async function auto() {
   ps('refresh');
   for (const p of PAGES) {
     if (only && p.key !== only) continue;
-    if (!cfg[p.key]) { console.log(`No config for ${p.key}, skipping.`); continue; }
+    if (!cfg[p.key]) {
+      console.log(`No config for ${p.key}, skipping.`);
+      continue;
+    }
     await doPage(region, date, p, cfg[p.key], detailOnly);
   }
+
+  // Final safeguard: ensure Home Detail 1 exists if Apple TV Showcase 1 was captured
+  if (!only || only === 'home' || only === 'appletv') {
+    const home = PAGES[0];
+    const homeDetail1 = path.join(ROOT, region, home.folder, 'Detail Pages', fileNameFor(region, home.slug, date, 1, true));
+    if (!fs.existsSync(homeDetail1)) copyAppleTvShowcase1ToHome(region, date);
+  }
+
   console.log('\nAll done.');
 }
 
@@ -593,13 +1073,17 @@ async function maximize() {
   console.log('Now run: node index.js calib, then node index.js setup');
 }
 
-const cmd = process.argv[2];
-try {
-  if (cmd === 'calib') await calib();
-  else if (cmd === 'setup') await setup();
-  else if (cmd === 'auto') await auto();
-  else if (cmd === 'maximize') await maximize();
-  else console.log('Use: node index.js maximize | calib | setup | auto <region> [home|appletv|mls|store]');
-} catch (e) {
-  console.error('FAILED:', e.message);
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  for (const d of [TMP, ROOT]) fs.mkdirSync(d, { recursive: true });
+  const cmd = process.argv[2];
+  try {
+    if (cmd === 'calib') await calib();
+    else if (cmd === 'setup') await setup();
+    else if (cmd === 'auto') await auto();
+    else if (cmd === 'maximize') await maximize();
+    else console.log('Use: node index.js maximize | calib | setup | auto <region> [home|appletv|mls|store] [detail]');
+  } catch (e) {
+    console.error('FAILED:', e.message);
+  }
 }
