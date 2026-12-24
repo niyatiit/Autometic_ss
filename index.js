@@ -79,9 +79,18 @@ export const PAGES = [
   },
   {
     key: 'store', slug: 'store', label: 'Store', folder: 'Store',
-    allPopup: true, settleMs: 900, warmWaitMs: 3500,
-    maxSteps: 360, warmMaxSteps: 400, bottomWaitMs: 3000, bottomRetries: 4,
-    topMaxTries: 12,
+    allPopup: true,
+    settleMs: 900,
+    warmScrollAmount: 22,
+    warmStepMs: 500,
+    warmWaitMs: 3500,
+    warmMaxSteps: 500,
+    maxSteps: 500,
+    bottomWaitMs: 3000,        // pause 3s when Store seems to reach the end, then scroll again
+    bottomRetries: 6,          // keep pausing 3s + scrolling up to 6 times until true bottom
+    bottomPokeFactor: 0.75,    // slightly firmer scroll poke to trigger next lazy-loaded section
+    maxInPlaceResets: 4,       // reset stall counter when lazy rows load in place
+    topMaxTries: 15,           // extra scroll-up checks for very long Store pages
   },
 ];
 // ==================================================
