@@ -189,10 +189,12 @@ function macPs(action, o) {
     case 'scrollup':
       keyScroll(r, Number(o.Amount), 1);
       return '';
-    case 'click':
+    case 'click': {
       cursorCentered = false;
-      run(CLICLICK, [`c:${Math.round(o.X)},${Math.round(o.Y)}`]);
+      const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
+      run(CLICLICK, [`m:${x},${y}`, 'w:120', `c:${x},${y}`]);
       return '';
+    }
     case 'hoverclick': {
       cursorCentered = false;
       const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
