@@ -78,6 +78,15 @@ function ensureCenterCursor(r) {
   cursorCentered = true;
 }
 
+function ensureMacFront() {
+  run('osascript', ['-e', `
+    tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
+    if not isFront then
+      tell application "${MAC_APP}" to activate
+      delay 0.15
+    end if`]);
+}
+
 function keyScroll(r, clicks, dir) {
   const n = Math.max(1, Math.round(Number(clicks) || 0));
   if (n <= 0) return;
@@ -85,13 +94,27 @@ function keyScroll(r, clicks, dir) {
   // 125 = Down arrow, 126 = Up arrow
   const code = dir < 0 ? 125 : 126;
   const delaySec = n >= 15 ? '0.004' : '0.006';
-  run('osascript', ['-e', `
-    tell application "System Events"
-      repeat ${n} times
-        key code ${code}
-        delay ${delaySec}
-      end repeat
-    end tell`]);
+  // Ensure Apple TV is frontmost before sending arrow keys so they never leak into Terminal (^[[B)
+  const out = run('osascript', ['-e', `
+    tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
+    if not isFront then
+      tell application "${MAC_APP}" to activate
+      delay 0.15
+      tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
+    end if
+    if isFront then
+      tell application "System Events"
+        repeat ${n} times
+          key code ${code}
+          delay ${delaySec}
+        end repeat
+      end tell
+      return "ok"
+    end if
+    return "unfocused"`]);
+  if (out !== 'ok') {
+    throw new Error(`Could not focus "${MAC_APP}" before scrolling; stopped so arrow keys do not go to Terminal.`);
+  }
 }
 
 function macHasDialog() {
@@ -190,12 +213,14 @@ function macPs(action, o) {
       keyScroll(r, Number(o.Amount), 1);
       return '';
     case 'click': {
+      ensureMacFront();
       cursorCentered = false;
       const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
       run(CLICLICK, [`m:${x},${y}`, 'w:120', `c:${x},${y}`]);
       return '';
     }
     case 'hoverclick': {
+      ensureMacFront();
       cursorCentered = false;
       const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
       // Move near the target first so hover arrows/buttons appear, then click
@@ -204,6 +229,7 @@ function macPs(action, o) {
       return '';
     }
     case 'key':
+      ensureMacFront();
       run(CLICLICK, ['kp:arrow-right']);
       return '';
   }

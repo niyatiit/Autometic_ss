@@ -49,7 +49,8 @@ const CFG = {
 };
 
 // copyFromAppleTvShowcase1: Home detail 1 is a copy of Apple TV Showcase 1
-// trialFirst: detail 1 = click Free Trial button, screenshot pop-up, Cancel
+// firstPopup: detail 1 = click middle of banner (c.hero), screenshot pop-up, Cancel; details 2..N = normal full-page scroll
+// trialFirst: detail 1 = click Free Trial button (c.trial), screenshot pop-up, Cancel; details 2..N = normal full-page scroll
 // allPopup:   every detail = click middle of banner, screenshot pop-up, Cancel
 export const PAGES = [
   {
@@ -79,7 +80,7 @@ export const PAGES = [
   },
   {
     key: 'store', slug: 'store', label: 'Store', folder: 'Store',
-    allPopup: true,
+    firstPopup: true,
     settleMs: 900,
     warmScrollAmount: 22,
     warmStepMs: 500,
@@ -568,7 +569,12 @@ async function capturePage(name, outFile, page, warm = true) {
       let { shift, score } = findShift(P, C, expected);
       let resumedFromWait = false;
 
-      const isRealShift = (d, s, sc) => d >= 1.0 && (s >= 12 || (s >= 4 && sc < d * 0.6 && sc < 8));
+      const isRealShift = (d, s, sc) => {
+        if (d < 1.0) return false;
+        // Reject bogus non-overlapping matches (e.g. err 80.7 when screen changed without scrolling)
+        if (s >= 12) return sc < 25 && sc < d * 0.85;
+        return s >= 4 && sc < d * 0.6 && sc < 8;
+      };
 
       // Patience checks when hitting possible bottom or slow network / long lazy-load page
       if (!isRealShift(diff, shift, score)) {
@@ -938,8 +944,8 @@ async function setup() {
       a = await ask('4) Show the FIRST slide. Put the mouse on the Free Trial button, then Enter (type n if none): ');
       if (a !== 'n') { c.trial = record(); console.log('   saved', c.trial); }
     }
-    if (p.trialFirst || p.allPopup) {
-      const how = p.allPopup ? 'the middle of the banner' : 'the Free Trial button';
+    if (p.trialFirst || p.firstPopup || p.allPopup) {
+      const how = (p.firstPopup || p.allPopup) ? 'the middle of the banner' : 'the Free Trial button';
       a = await ask(`5) Click ${how} yourself to open the pop-up. Put the mouse on CANCEL (do NOT click Confirm), then Enter (type n if none): `);
       if (a !== 'n') { c.cancel = record(); console.log('   saved', c.cancel); clickAt(c.cancel); }
     }
@@ -1024,9 +1030,10 @@ async function doPage(region, date, page, c, detailOnly) {
     }
     const outFile = path.join(dDir, nameOf(k, true));
     const trial = page.trialFirst && k === 1;
+    const firstHeroPopup = page.firstPopup && k === 1;
 
-    // pop-up details (Store: all slides; Apple TV and MLS: slide 1 Free Trial button)
-    if (page.allPopup || trial) {
+    // pop-up details (Store: slide 1 banner spot; Apple TV and MLS: slide 1 Free Trial button)
+    if (page.allPopup || firstHeroPopup || trial) {
       const pos = trial ? c.trial : c.hero;
       if (!pos || !c.cancel) {
         console.log('    Pop-up positions missing. Run setup again.');
