@@ -20,19 +20,20 @@ const CFG = {
     : { left: 280, top: 34, right: 12, bottom: 30 },
   scrollStepFrac: 0.50,      // keep ~50% overlap between stitched frames
   warmScrollAmount: 18,      // faster big jumps during single warm-up pass
-  warmStepMs: 300,           // wait after each warm-up jump
-  warmWaitMs: 1500,          // wait at bottom after warm-up pass
-  warmMaxSteps: 220,         // safety limit for warm-up scroll
-  settleMs: 550,             // wait after each capture scroll step
-  loadRetryMs: 550,          // wait between retries when images are still loading
-  maxLoadRetries: 8,         // max retries per frame when blank/placeholder detected
+  warmStepMs: 450,           // wait after each warm-up jump
+  warmWaitMs: 3000,          // wait 3s at bottom after warm-up pass (slow network)
+  warmMaxSteps: 300,         // safety limit for warm-up scroll
+  settleMs: 750,             // wait after each capture scroll step
+  loadRetryMs: 1000,         // wait between retries when images are still loading
+  maxLoadRetries: 10,        // max retries per frame when blank/placeholder detected
   blankRunLimit: 0.35,       // flat vertical run share treated as unloaded
   placeholderLimit: 0.25,    // flat mid-tone cell share treated as unloaded cards
-  bottomWaitMs: 1100,        // patience wait when scroll hits possible bottom
-  bottomRetries: 2,          // extra lazy-load checks before declaring true bottom
-  maxSteps: 180,             // safety limit for capture scroll steps
+  bottomWaitMs: 3000,        // wait 3s when scroll hits possible bottom (slow network)
+  bottomRetries: 3,          // extra lazy-load checks before declaring true bottom
+  maxSteps: 240,             // safety limit for capture scroll steps
   slideThreshold: 3,         // min hero diff to confirm slide changed
-  pageLoadMs: 1400,          // wait after clicking sidebar / opening detail page
+  sidebarClickGapMs: 650,    // pause between 1st and 2nd sidebar click (> double-click window)
+  pageLoadMs: 2000,          // wait after clicking sidebar / opening detail page
   popupMs: 1200,             // wait after clicking popup trigger
   popupThreshold: 4,         // min diff to confirm popup opened / closed
   maxSlides: 30,             // safety cap on carousel slides
@@ -51,20 +52,25 @@ const CFG = {
 // trialFirst: detail 1 = click Free Trial button, screenshot pop-up, Cancel
 // allPopup:   every detail = click middle of banner, screenshot pop-up, Cancel
 export const PAGES = [
-  { key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home', skipFirst: true },
+  {
+    key: 'home', slug: 'watch_now', label: 'Home', folder: 'Home',
+    skipFirst: true, warmWaitMs: 3000, bottomWaitMs: 3000, bottomRetries: 3,
+    maxSteps: 260, warmMaxSteps: 320,
+  },
   {
     key: 'appletv', slug: 'appletvplus', label: 'Apple TV', folder: 'AppleTV',
     trialFirst: true, copyShowcase1ToHome: true,
+    warmWaitMs: 3000, bottomWaitMs: 3000, bottomRetries: 3,
   },
   {
     key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS',
-    trialFirst: true, warmWaitMs: 2500, maxSteps: 200, warmMaxSteps: 260,
-    bottomRetries: 3,
+    trialFirst: true, warmWaitMs: 3000, bottomWaitMs: 3000, bottomRetries: 3,
+    maxSteps: 260, warmMaxSteps: 320,
   },
   {
     key: 'store', slug: 'store', label: 'Store', folder: 'Store',
     allPopup: true, settleMs: 900, warmWaitMs: 3500,
-    maxSteps: 300, warmMaxSteps: 360, bottomWaitMs: 1500, bottomRetries: 3,
+    maxSteps: 300, warmMaxSteps: 360, bottomWaitMs: 3000, bottomRetries: 3,
   },
 ];
 // ==================================================
@@ -409,8 +415,8 @@ async function shotLoaded(file, strict = false) {
     if (clean && diff < 1.0) return g;
     if (diff < 0.8) {
       stableCount++;
-      // If screen hasn't changed at all for 2 checks after retrying, stop waiting (e.g. valid solid dark banner/footer)
-      if (stableCount >= 2 && blank < 0.85) return g;
+      // If screen hasn't changed for 3 retries (~3s), stop waiting (e.g. valid solid dark banner/footer)
+      if (stableCount >= 3 && blank < 0.85) return g;
     } else {
       stableCount = 0;
     }
@@ -445,7 +451,7 @@ export function computeStitchPlan(frames, frameHeight, trimPx = CFG.trimPx) {
 // ---------- warm-up (runs ONCE per area before Showcase 1) ----------
 async function warmUp(page) {
   await toTopVerified(true);
-  await sleep(300);
+  await sleep(400);
 
   let last = await peek('warm0');
   const maxWarm = page.warmMaxSteps || CFG.warmMaxSteps;
@@ -458,24 +464,33 @@ async function warmUp(page) {
     await sleep(CFG.warmStepMs);
     const g = await peek('warm');
     if (meanDiff(last, g) < 1.2) {
-      stalled++;
-      if (stalled >= bottomRetries) break;
-      // Wait for lazy-loaded rows at bottom before deciding we reached the end
-      await sleep(bottomWaitMs);
-      const g2 = await peek('warm_retry');
-      if (meanDiff(last, g2) >= 1.2) {
-        stalled = 0;
+      let resumed = false;
+      while (stalled < bottomRetries) {
+        stalled++;
+        console.log(`    warm-up stalled, waiting ${bottomWaitMs}ms for slow network (${stalled}/${bottomRetries})...`);
+        await sleep(bottomWaitMs);
+        scrollDown(CFG.warmScrollAmount);
+        await sleep(CFG.warmStepMs + 250);
+        const g2 = await peek('warm_retry');
+        if (meanDiff(last, g2) >= 1.2) {
+          console.log('    warm-up resumed after network wait.');
+          stalled = 0;
+          last = g2;
+          resumed = true;
+          break;
+        }
         last = g2;
-        continue;
       }
-      last = g2;
+      if (!resumed) break;
       continue;
     }
     stalled = 0;
     last = g;
   }
 
-  await sleep(page.warmWaitMs || CFG.warmWaitMs);
+  const finalWait = page.warmWaitMs || CFG.warmWaitMs;
+  console.log(`    warm-up reached bottom, waiting ${finalWait}ms...`);
+  await sleep(finalWait);
   await toTopVerified(true);
 }
 
@@ -526,56 +541,41 @@ async function capturePage(name, outFile, page, warm = true) {
       const curFile = tmpFile(`${name}_${i}`);
       let C = await shotLoaded(curFile, false);
       let diff = meanDiff(P, C);
+      const expected = calibrated ? (lastShift || targetShift) : 0;
+      let { shift, score } = findShift(P, C, expected);
+      let resumedFromWait = false;
 
-      // Patience checks when hitting possible bottom (handles slow lazy-load expansion)
-      if (diff < 1.2) {
-        let moved = false;
+      // Patience checks when hitting possible bottom or slow network stall
+      if (diff < 1.2 || (calibrated && shift < 12)) {
+        let resumed = false;
         for (let r = 1; r <= bottomRetries; r++) {
+          console.log(`    possible bottom / slow load, waiting ${bottomWaitMs}ms (${r}/${bottomRetries})...`);
           await sleep(bottomWaitMs);
-          // Small scroll poke in case inertial scroll stalled or lazy content expanded below
-          scrollDown(Math.max(2, Math.round(clicks * 0.5)));
-          await sleep(450);
+          // Scroll gently so newly lazy-loaded shelves below the fold are revealed with good overlap
+          const poke = Math.max(2, Math.round(clicks * 0.6));
+          scrollDown(poke);
+          await sleep(Math.max(settleMs, 650));
           safeUnlink(curFile);
           C = await shotLoaded(curFile, false);
           diff = meanDiff(P, C);
-          if (diff >= 1.2) { moved = true; break; }
-        }
-        if (!moved) {
-          safeUnlink(curFile);
-          stopReason = 'bottom';
-          break;
-        }
-      }
-
-      const expected = calibrated ? (lastShift || targetShift) : 0;
-      const { shift, score } = findShift(P, C, expected);
-
-      if (calibrated && shift < 12) {
-        // Confirm it's genuinely the bottom and not a flat gap or stalled lazy load
-        let confirmed = false;
-        for (let r = 1; r <= bottomRetries; r++) {
-          await sleep(bottomWaitMs);
-          scrollDown(Math.max(2, Math.round(clicks * 0.5)));
-          await sleep(450);
-          safeUnlink(curFile);
-          C = await shotLoaded(curFile, false);
-          const check = findShift(P, C, expected);
-          if (check.shift >= 12) {
-            confirmed = true;
-            frames.push({ file: curFile, shift: check.shift });
-            P = C;
-            lastShift = check.shift;
-            step = i;
-            console.log(`    step ${i} ok (shift ${check.shift}px, lazy resumed)`);
+          ({ shift, score } = findShift(P, C, expected));
+          if (diff >= 1.2 && shift >= 12) {
+            console.log(`    step ${i} resumed after wait (shift ${shift}px, err ${score.toFixed(1)})`);
+            resumed = true;
+            resumedFromWait = true;
             break;
           }
+          if (diff >= 1.2 && shift < 12) {
+            console.log(`    content loaded in place (diff ${diff.toFixed(1)}, shift ${shift}px); continuing check`);
+            P = C;
+          }
         }
-        if (!confirmed) {
+        if (!resumed) {
+          console.log(`    confirmed bottom after ${bottomRetries} waits (${(bottomRetries * bottomWaitMs / 1000).toFixed(1)}s).`);
           safeUnlink(curFile);
           stopReason = 'bottom';
           break;
         }
-        continue;
       }
 
       // First-time calibration (shared across remaining pages of same height)
@@ -589,7 +589,7 @@ async function capturePage(name, outFile, page, warm = true) {
           clicks = 3;
           calibrated = true;
         }
-      } else if (shift > maxSafeShift && clicks > 1) {
+      } else if (!resumedFromWait && shift > maxSafeShift && clicks > 1) {
         // Keep overlap healthy if scroll accelerated on a section
         const pxPer = shift / clicks;
         cachedPxPerClick = pxPer;
@@ -600,7 +600,9 @@ async function capturePage(name, outFile, page, warm = true) {
       P = C;
       lastShift = shift;
       step = i;
-      console.log(`    step ${i} ok (shift ${shift}px, err ${score.toFixed(1)})`);
+      if (!resumedFromWait) {
+        console.log(`    step ${i} ok (shift ${shift}px, err ${score.toFixed(1)})`);
+      }
     }
 
     if (stopReason === 'maxSteps') {
@@ -686,11 +688,11 @@ async function waitForContent() {
   for (let t = 1; t <= 20; t++) {
     const g = await peek('wait');
     if (!isBlank(g)) {
-      await sleep(350);
+      await sleep(900);
       return true;
     }
     console.log(`    waiting for the page to load (${t})`);
-    await sleep(600);
+    await sleep(1000);
   }
   return false;
 }
@@ -700,7 +702,10 @@ function clickAt(pos, method = 'click') {
   ps(method, { X: r.L + pos.x, Y: r.T + pos.y });
 }
 
+// Click the sidebar item ("first point") TWICE so a section left on a detail/sub-page resets to the start
 async function openPage(cfgPage) {
+  clickAt(cfgPage.sidebar);
+  await sleep(CFG.sidebarClickGapMs);
   clickAt(cfgPage.sidebar);
   knownTop = false;
   scrolled = 0;
@@ -797,29 +802,52 @@ async function nextSlide(c, ref, before, tag) {
   return null;
 }
 
-async function goToSlide(c, ref, target, tag, total) {
+export function bestSlideMatch(tops, current) {
+  if (!tops || !tops.length || !current) return { idx: -1, diff: Infinity, runnerUpDiff: Infinity };
+  let bestIdx = -1;
+  let bestDiff = Infinity;
+  let runnerUpDiff = Infinity;
+  for (let i = 0; i < tops.length; i++) {
+    const d = meanDiff(tops[i], current);
+    if (d < bestDiff) {
+      runnerUpDiff = bestDiff;
+      bestDiff = d;
+      bestIdx = i;
+    } else if (d < runnerUpDiff) {
+      runnerUpDiff = d;
+    }
+  }
+  return { idx: bestIdx, diff: bestDiff, runnerUpDiff };
+}
+
+async function goToSlide(c, ref, tops, targetIdx, tag, total) {
   let current = await grabTop(tag);
   for (let j = 0; j <= total && current; j++) {
-    if (meanDiff(target, current) < CFG.matchThreshold) return current;
+    const m = bestSlideMatch(tops, current);
+    const targetDiff = meanDiff(tops[targetIdx], current);
+    if (m.idx === targetIdx && m.diff < CFG.matchThreshold) {
+      const nextBest = m.runnerUpDiff === Infinity ? '-' : m.runnerUpDiff.toFixed(1);
+      console.log(`    matched slide ${targetIdx + 1}/${total} (diff ${m.diff.toFixed(1)}, next-best ${nextBest})`);
+      return current;
+    }
+    if (targetDiff < CFG.matchThreshold && m.idx !== targetIdx) {
+      console.log(`    close to slide ${targetIdx + 1} (${targetDiff.toFixed(1)}) but closer to slide ${m.idx + 1} (${m.diff.toFixed(1)}), stepping...`);
+    } else if (j === 0 && m.idx !== -1 && m.diff < CFG.matchThreshold) {
+      console.log(`    starting on slide ${m.idx + 1}/${total}, stepping to slide ${targetIdx + 1}/${total}...`);
+    }
     if (!c.next) break;
     current = await nextSlide(c, ref, current, `${tag}_${j}`);
   }
   return null;
 }
 
-// go back to the sidebar page and show slide number k
+// go back to the sidebar page (double-click resets to start) and show slide number k in showcase order
 async function showSlide(c, ref, tops, k, total) {
   if (!(await backToPage(c, ref))) {
     console.log('    Could not return to the main page.');
     return null;
   }
-  if (k !== 1) return goToSlide(c, ref, tops[k - 1], `db${k}`, total);
-  const before = await grabTop(`db${k}`);
-  if (total > 1 && meanDiff(tops[0], before) >= CFG.matchThreshold) {
-    const last = await goToSlide(c, ref, tops[total - 1], `db${k}`, total);
-    return last && nextSlide(c, ref, last, `db${k}_first`);
-  }
-  return before;
+  return goToSlide(c, ref, tops, k - 1, `db${k}`, total);
 }
 
 function fileNameFor(region, slug, date, n, isDetail) {
@@ -861,10 +889,8 @@ async function setup() {
     console.log('   saved', c.sidebar);
 
     ps('refresh');
-    clickAt(c.sidebar);
-    knownTop = false;
-    scrolled = 0;
-    await sleep(CFG.pageLoadMs + 1000);
+    await openPage(c);
+    await sleep(1000);
     await toTopVerified(true);
     await sleep(500);
 
@@ -903,6 +929,7 @@ async function doPage(region, date, page, c, detailOnly) {
   ps('refresh');
   await closeDialog();
   await openPage(c);
+  await waitForContent();
   const tops = [];
   let ref = await grabScreen('start', true);
   let top = heroRegion(ref);
@@ -940,14 +967,14 @@ async function doPage(region, date, page, c, detailOnly) {
     }
     top = t;
 
-    const idx = tops.findIndex(old => meanDiff(old, top) < CFG.matchThreshold);
-    if (idx !== -1) {
-      if (idx === 1 && n > 2) {
+    const match = bestSlideMatch(tops, top);
+    if (match.idx !== -1 && match.diff < CFG.matchThreshold) {
+      if (match.idx === 1 && n > 2) {
         total = n - 1;
         tops.pop();
         if (!detailOnly) safeUnlink(path.join(sDir, nameOf(n, false)));
       }
-      console.log(`  Carousel looped back to slide #${idx + 1}. Showcase done.`);
+      console.log(`  Carousel looped back to slide #${match.idx + 1} (diff ${match.diff.toFixed(1)}). Showcase done.`);
       break;
     }
   }
@@ -958,7 +985,7 @@ async function doPage(region, date, page, c, detailOnly) {
     console.log(`\n  Detail ${k}`);
     if (page.skipFirst && k === 1) {
       if (!copyAppleTvShowcase1ToHome(region, date)) {
-        console.log('    Will be copied automatically from Apple TV Showcase 1 when Apple TV runs.');
+        console.log('    Will be copied automatically from Apple TV Showcase 1.');
       }
       continue;
     }
@@ -1050,11 +1077,24 @@ async function auto() {
     await doPage(region, date, p, cfg[p.key], detailOnly);
   }
 
-  // Final safeguard: ensure Home Detail 1 exists if Apple TV Showcase 1 was captured
+  // Final safeguard: ensure Home Detail 1 exists (copy of Apple TV Showcase 1)
   if (!only || only === 'home' || only === 'appletv') {
-    const home = PAGES[0];
+    const home = PAGES.find(p => p.key === 'home');
+    const appleTv = PAGES.find(p => p.key === 'appletv');
     const homeDetail1 = path.join(ROOT, region, home.folder, 'Detail Pages', fileNameFor(region, home.slug, date, 1, true));
-    if (!fs.existsSync(homeDetail1)) copyAppleTvShowcase1ToHome(region, date);
+    if (!fs.existsSync(homeDetail1)) {
+      if (!copyAppleTvShowcase1ToHome(region, date) && only === 'home' && !detailOnly && cfg[appleTv.key]) {
+        console.log(`\n########## ${appleTv.label} Showcase 1 (for Home Detail 1) ##########`);
+        const sDir = path.join(ROOT, region, appleTv.folder, 'Showcase');
+        fs.mkdirSync(sDir, { recursive: true });
+        await closeDialog();
+        await openPage(cfg[appleTv.key]);
+        await waitForContent();
+        const outFile = path.join(sDir, fileNameFor(region, appleTv.slug, date, 1, false));
+        await capturePage(`${appleTv.key}1`, outFile, appleTv, true);
+        copyAppleTvShowcase1ToHome(region, date);
+      }
+    }
   }
 
   console.log('\nAll done.');
