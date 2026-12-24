@@ -32,7 +32,7 @@ const CFG = {
   bottomRetries: 3,          // extra lazy-load checks before declaring true bottom
   maxSteps: 240,             // safety limit for capture scroll steps
   slideThreshold: 3,         // min hero diff to confirm slide changed
-  sidebarClickGapMs: 1000,   // pause between 1st and 2nd sidebar click (> double-click window)
+  sidebarClickGapMs: 450,    // pause between initial select click and double-click reset
   pageLoadMs: 2000,          // wait after clicking sidebar / opening detail page
   popupMs: 1200,             // wait after clicking popup trigger
   popupThreshold: 4,         // min diff to confirm popup opened / closed
@@ -738,16 +738,20 @@ function clickAt(pos, method = 'click') {
   ps(method, { X: r.L + pos.x, Y: r.T + pos.y });
 }
 
-// Click the sidebar item ("first point") TWICE so a section left on a detail/sub-page resets to the start
+// Select and DOUBLE-CLICK the sidebar item ("starting point") so every area resets to the start
+// for both Showcase and Detail Pages (handles tab switching and native double-click resets).
 async function openPage(cfgPage, label = '') {
   const tag = label ? `"${label}" ` : '';
-  // Focus the TV window before click 1 so neither click is wasted on window activation
+  if (!cfgPage?.sidebar) {
+    throw new Error(`Sidebar position missing for ${tag || 'page'}. Run: node index.js setup`);
+  }
+  // Focus the TV window first so neither click is wasted on window activation
   ps('refresh');
-  console.log(`    clicking ${tag}sidebar point (1/2)...`);
-  clickAt(cfgPage.sidebar);
+  console.log(`    selecting ${tag}sidebar point...`);
+  clickAt(cfgPage.sidebar, 'click');
   await sleep(CFG.sidebarClickGapMs);
-  console.log(`    clicking ${tag}sidebar point (2/2)...`);
-  clickAt(cfgPage.sidebar);
+  console.log(`    double-clicking ${tag}sidebar point to reset to start...`);
+  clickAt(cfgPage.sidebar, 'doubleclick');
   knownTop = false;
   scrolled = 0;
   await sleep(CFG.pageLoadMs);

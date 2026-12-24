@@ -219,6 +219,13 @@ function macPs(action, o) {
       run(CLICLICK, [`m:${x},${y}`, 'w:120', `c:${x},${y}`]);
       return '';
     }
+    case 'doubleclick': {
+      ensureMacFront();
+      cursorCentered = false;
+      const x = Math.round(Number(o.X)), y = Math.round(Number(o.Y));
+      run(CLICLICK, [`m:${x},${y}`, 'w:120', `dc:${x},${y}`]);
+      return '';
+    }
     case 'hoverclick': {
       ensureMacFront();
       cursorCentered = false;
@@ -239,7 +246,6 @@ function macPs(action, o) {
 function winPs(action, o) {
   if (action === 'hasdialog') return 'no';
   if (action === 'dismiss' || action === 'back' || action === 'key') return '';
-  if (action === 'hoverclick') action = 'click';
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', path.join(__dirname, 'win.ps1'),
     '-Action', action, '-Proc', WIN_PROC];

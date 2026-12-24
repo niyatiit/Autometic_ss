@@ -71,9 +71,32 @@ switch ($Action) {
   }
   "scrolldown" { Scroll-Wheel -120 }
   "scrollup"   { Scroll-Wheel 120 }
+  "refresh" {
+    # window already focused above
+  }
   "click" {
+    [W]::SetCursorPos($X, $Y) | Out-Null
+    [W]::mouse_event(0x0001, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 120
+    [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+  }
+  "doubleclick" {
+    [W]::SetCursorPos($X, $Y) | Out-Null
+    [W]::mouse_event(0x0001, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 120
+    [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 50
+    [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [W]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 50
+    [W]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+  }
+  "hoverclick" {
     # move near the target first so hover buttons appear
-    [W]::SetCursorPos($X - 80, $Y) | Out-Null
+    [W]::SetCursorPos([Math]::Max(0, $X - 80), $Y) | Out-Null
     [W]::mouse_event(0x0001, 1, 0, 0, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 250
     [W]::SetCursorPos($X, $Y) | Out-Null
