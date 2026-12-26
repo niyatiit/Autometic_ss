@@ -93,7 +93,9 @@ function keyScroll(r, clicks, dir) {
   ensureCenterCursor(r);
   // 125 = Down arrow, 126 = Up arrow
   const code = dir < 0 ? 125 : 126;
-  const delaySec = n >= 15 ? '0.004' : '0.006';
+  // Give TV.app enough time between presses on normal scrolls so events are not dropped;
+  // keep huge toTop jumps reasonably fast since toTopVerified follows up with checks.
+  const delaySec = n > 30 ? '0.008' : '0.022';
   // Ensure Apple TV is frontmost before sending arrow keys so they never leak into Terminal (^[[B)
   const out = run('osascript', ['-e', `
     tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
@@ -115,6 +117,66 @@ function keyScroll(r, clicks, dir) {
   if (out !== 'ok') {
     throw new Error(`Could not focus "${MAC_APP}" before scrolling; stopped so arrow keys do not go to Terminal.`);
   }
+}
+
+function centerCursorAlways(r) {
+  const cx = r.x + Math.round(r.w * 0.52);
+  const cy = r.y + Math.round(r.h * 0.55);
+  run(CLICLICK, [`m:${cx},${cy}`]);
+  cursorCentered = true;
+}
+
+function macWheelScroll(r, amount, dir) {
+  const n = Math.max(1, Math.round(Number(amount) || 0));
+  if (n <= 0) return 'none';
+  ensureMacFront();
+  centerCursorAlways(r);
+  const reps = Math.max(2, Math.min(8, Math.round(n / 2)));
+  const lines = dir < 0 ? -4 : 4;
+  try {
+    run('osascript', ['-l', 'JavaScript', '-e', `
+      ObjC.import('CoreGraphics');
+      ObjC.import('Foundation');
+      for (var i = 0; i < ${reps}; i++) {
+        var ev = $.CGEventCreateScrollWheelEvent2(null, 1, 1, ${lines}, 0, 0);
+        if (!ev) throw new Error('null scroll event');
+        $.CGEventPost($.kCGHIDEventTap, ev);
+        $.NSThread.sleepForTimeInterval(0.06);
+      }
+      'wheel';`]);
+    return 'wheel';
+  } catch {
+    return macPageScroll(r, 1, dir);
+  }
+}
+
+function macPageScroll(r, pages, dir) {
+  const n = Math.max(1, Math.round(Number(pages) || 1));
+  ensureMacFront();
+  centerCursorAlways(r);
+  // 121 = Page Down, 116 = Page Up
+  const code = dir < 0 ? 121 : 116;
+  const out = run('osascript', ['-e', `
+    tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
+    if not isFront then
+      tell application "${MAC_APP}" to activate
+      delay 0.15
+      tell application "System Events" to set isFront to (frontmost of process "${MAC_APP}")
+    end if
+    if isFront then
+      tell application "System Events"
+        repeat ${n} times
+          key code ${code}
+          delay 0.08
+        end repeat
+      end tell
+      return "ok"
+    end if
+    return "unfocused"`]);
+  if (out !== 'ok') {
+    throw new Error(`Could not focus "${MAC_APP}" before scrolling; stopped so keys do not go to Terminal.`);
+  }
+  return 'pagedown';
 }
 
 function macHasDialog() {
@@ -212,6 +274,10 @@ function macPs(action, o) {
     case 'scrollup':
       keyScroll(r, Number(o.Amount), 1);
       return '';
+    case 'wheeldown':
+      return macWheelScroll(r, Number(o.Amount), -1);
+    case 'pagedown':
+      return macPageScroll(r, Number(o.Amount), -1);
     case 'click': {
       ensureMacFront();
       cursorCentered = false;
@@ -246,6 +312,11 @@ function macPs(action, o) {
 function winPs(action, o) {
   if (action === 'hasdialog') return 'no';
   if (action === 'dismiss' || action === 'back' || action === 'key') return '';
+  if (action === 'wheeldown') action = 'scrolldown';
+  if (action === 'pagedown') {
+    action = 'scrolldown';
+    o = { ...o, Amount: Math.max(1, Number(o.Amount) || 1) * 8 };
+  }
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', path.join(__dirname, 'win.ps1'),
     '-Action', action, '-Proc', WIN_PROC];
