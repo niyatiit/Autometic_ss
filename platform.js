@@ -230,6 +230,112 @@ function macDismissDialog() {
   }
 }
 
+function macDismissStorePopup(deepWindow = false) {
+  cursorCentered = false;
+  try {
+    ensureMacFront();
+    // Dynamically find and click a safe Cancel/Close button at ANY coordinate (never Buy/Rent/Subscribe/Confirm),
+    // skipping the main window traffic-light close button (AXCloseButton). Falls back to Escape when not deep-scanning.
+    const out = run('osascript', ['-e', `
+      set safeNames to {"Cancel", "Not Now", "Dismiss", "Cancelar", "Ahora no", "Cerrar", "Close"}
+      tell application "System Events"
+        tell process "${MAC_APP}"
+          -- 1. Native sheet on window 1 (direct + nested safe button)
+          try
+            if (count of sheets of window 1) > 0 then
+              set s to sheet 1 of window 1
+              repeat with nm in safeNames
+                if exists button (nm as text) of s then
+                  click button (nm as text) of s
+                  return "sheet:" & (nm as text)
+                end if
+              end repeat
+              repeat with el in (entire contents of s)
+                try
+                  if class of el is button then
+                    set sr to ""
+                    try
+                      set sr to (value of attribute "AXSubrole" of el as text)
+                    end try
+                    if sr is not "AXCloseButton" then
+                      set bn to (name of el as text)
+                      if safeNames contains bn then
+                        click el
+                        return "sheet-nested:" & bn
+                      end if
+                    end if
+                  end if
+                end try
+              end repeat
+            end if
+          end try
+          -- 2. Separate pop-up window (count > 1)
+          try
+            if (count of windows) > 1 then
+              set w to window 1
+              repeat with nm in safeNames
+                if exists button (nm as text) of w then
+                  set sr to ""
+                  try
+                    set sr to (value of attribute "AXSubrole" of button (nm as text) of w as text)
+                  end try
+                  if sr is not "AXCloseButton" then
+                    click button (nm as text) of w
+                    return "win:" & (nm as text)
+                  end if
+                end if
+              end repeat
+              repeat with el in (entire contents of w)
+                try
+                  if class of el is button then
+                    set sr to ""
+                    try
+                      set sr to (value of attribute "AXSubrole" of el as text)
+                    end try
+                    if sr is not "AXCloseButton" then
+                      set bn to (name of el as text)
+                      if safeNames contains bn then
+                        click el
+                        return "win-nested:" & bn
+                      end if
+                    end if
+                  end if
+                end try
+              end repeat
+            end if
+          end try
+          -- 3. Deep scan inside window 1 for in-window pop-up/modal button at any coordinate
+          if ${deepWindow ? 'true' : 'false'} then
+            repeat with el in (entire contents of window 1)
+              try
+                if class of el is button then
+                  set sr to ""
+                  try
+                    set sr to (value of attribute "AXSubrole" of el as text)
+                  end try
+                  if sr is not "AXCloseButton" then
+                    set bn to (name of el as text)
+                    if safeNames contains bn then
+                      click el
+                      return "modal:" & bn
+                    end if
+                  end if
+                end if
+              end try
+            end repeat
+            return "none"
+          end if
+          -- 4. Safe fallback: Escape key
+          key code 53
+          return "esc"
+        end tell
+      end tell`]);
+    return out;
+  } catch {
+    return 'none';
+  }
+}
+
 function macPs(action, o) {
   if (action === 'refresh') {
     cursorCentered = false;
@@ -246,6 +352,8 @@ function macPs(action, o) {
   }
   if (action === 'hasdialog') return macHasDialog();
   if (action === 'dismiss') return macDismissDialog();
+  if (action === 'dismiss_any') return macDismissStorePopup(false);
+  if (action === 'dismiss_modal') return macDismissStorePopup(true);
   if (action === 'back') {
     cursorCentered = false;
     run('osascript', ['-e', `
@@ -311,7 +419,7 @@ function macPs(action, o) {
 
 function winPs(action, o) {
   if (action === 'hasdialog') return 'no';
-  if (action === 'dismiss' || action === 'back' || action === 'key') return '';
+  if (action === 'dismiss' || action === 'dismiss_any' || action === 'dismiss_modal' || action === 'back' || action === 'key') return '';
   if (action === 'wheeldown') action = 'scrolldown';
   if (action === 'pagedown') {
     action = 'scrolldown';

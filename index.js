@@ -18,7 +18,7 @@ const CFG = {
   crop: IS_MAC
     ? { left: 280, top: 36, right: 18, bottom: 0 }
     : { left: 280, top: 34, right: 12, bottom: 30 },
-  scrollStepFrac: 0.50,      // keep ~50% overlap between stitched frames
+  scrollStepFrac: 0.62,      // keep ~38% overlap between stitched frames (faster than 0.50)
   warmScrollAmount: 18,      // faster big jumps during single warm-up pass
   warmStepMs: 450,           // wait after each warm-up jump
   warmWaitMs: 3000,          // wait 3s at bottom after warm-up pass (slow network)
@@ -44,7 +44,7 @@ const CFG = {
   trimPx: 6,                 // trim pixels at bottom edge between stitched frames
   jpgQuality: 95,
   maxJpgHeight: 65000,       // JPEG format max dimension is 65500px
-  framePngLevel: 1,          // fast lossless temp PNG compression (0-9)
+  framePngLevel: 0,          // fastest lossless temp PNG (no zlib wait)
 };
 
 // copyFromAppleTvShowcase1: Home detail 1 is a copy of Apple TV Showcase 1
@@ -65,15 +65,16 @@ export const PAGES = [
   {
     key: 'mls', slug: 'mlsseasonpass', label: 'MLS', folder: 'MLS',
     trialFirst: true,
-    settleMs: 950,
+    settleMs: 800,
     warmScrollAmount: 24,
-    warmStepMs: 700,
-    warmWaitMs: 4500,
+    warmStepMs: 550,
+    warmWaitMs: 3000,
     warmMaxSteps: 600,
     warmKick: true,            // bounce-kick up/down during warm-up to wake lazy-loaded sections
     maxSteps: 600,
-    bottomWaitMs: 3000,        // wait 3s when MLS seems to reach the end, then scroll again
-    bottomRetries: 8,          // keep waiting 3s + scrolling up to 8 times until true bottom
+    bottomWaitMs: 2500,        // wait 2.5s when MLS seems to reach the end, then scroll again
+    bottomRetries: 5,          // try up to 5x (arrow/wheel/pagedown/bounce+wheel) on warm-up & Showcase 1
+    detailBottomRetries: 3,    // faster 3x retry on detail pages / subsequent showcases
     bottomPokeFactor: 1.0,     // full step poke to trigger next lazy-loaded section
     bottomKick: true,          // alternate bounce-kick up/down on retries so MLS loads full length
     bottomKickUp: 2,           // small pull-up during capture retry bounce (keeps overlap)
@@ -86,15 +87,16 @@ export const PAGES = [
   {
     key: 'store', slug: 'store', label: 'Store', folder: 'Store',
     firstPopup: true,
-    settleMs: 950,
+    settleMs: 800,
     warmScrollAmount: 24,
-    warmStepMs: 700,
-    warmWaitMs: 4500,
+    warmStepMs: 550,
+    warmWaitMs: 3000,
     warmMaxSteps: 600,
     warmKick: true,            // bounce-kick up/down during warm-up to wake lazy-loaded sections
     maxSteps: 600,
-    bottomWaitMs: 3000,        // wait 3s when Store seems to reach the end, then scroll again
-    bottomRetries: 8,          // keep waiting 3s + scrolling up to 8 times until true bottom
+    bottomWaitMs: 2500,        // wait 2.5s when Store seems to reach the end, then scroll again
+    bottomRetries: 5,          // try up to 5x (arrow/wheel/pagedown/bounce+wheel) on warm-up & Showcase 1
+    detailBottomRetries: 3,    // faster 3x retry on detail pages / subsequent showcases
     bottomPokeFactor: 1.0,     // full step poke to trigger next lazy-loaded section
     bottomKick: true,          // alternate bounce-kick up/down on retries so Store loads full length
     bottomKickUp: 2,           // small pull-up during capture retry bounce (keeps overlap)
@@ -569,7 +571,7 @@ async function warmUp(page) {
   // Final check: pause and scroll again to confirm no more lazy-loaded length remains
   // (2s on Home/Apple TV, 3s on MLS/Store).
   const finalCheckWait = page.bottomWaitMs || 2000;
-  const finalChecks = page.longScroll ? 3 : 2;
+  const finalChecks = 2;
   for (let f = 1; f <= finalChecks; f++) {
     console.log(`    final warm-up check: waiting ${finalCheckWait}ms then scrolling again (${f}/${finalChecks})...`);
     await sleep(finalCheckWait);
@@ -633,7 +635,9 @@ async function warmUp(page) {
 async function capturePage(name, outFile, page, warm = true, c = null) {
   const settleMs = page.settleMs || CFG.settleMs;
   const maxSteps = page.maxSteps || CFG.maxSteps;
-  const bottomRetries = page.bottomRetries || CFG.bottomRetries;
+  const bottomRetries = (!warm && page.detailBottomRetries)
+    ? page.detailBottomRetries
+    : (page.bottomRetries || CFG.bottomRetries);
   const bottomWaitMs = page.bottomWaitMs || CFG.bottomWaitMs;
   const bottomPokeFactor = page.bottomPokeFactor || 0.6;
   const maxInPlaceResets = page.maxInPlaceResets || 2;
@@ -1053,8 +1057,23 @@ async function closeDialog() {
   return true;
 }
 
-// open a pop-up, save its screenshot, then press Cancel
-async function capturePopup(c, pos, outFile) {
+// Dynamically dismiss a Store pop-up/modal regardless of its Cancel button coordinate.
+// Never clicks Buy/Rent/Subscribe/Confirm; falls back to deep button scan only if still open.
+async function dismissStorePopup(openFrame = null) {
+  const first = ps('dismiss_any') || 'none';
+  await sleep(600);
+  if (openFrame) {
+    const after = await peek('st_after_dismiss');
+    if (meanDiff(openFrame, after) >= CFG.popupThreshold) return first;
+    const deep = ps('dismiss_modal') || 'none';
+    await sleep(700);
+    return deep !== 'none' ? deep : first;
+  }
+  return first;
+}
+
+// open a pop-up, save its screenshot, then press Cancel (or dynamic Cancel/Escape for Store)
+async function capturePopup(c, pos, outFile, opts = {}) {
   const before = await grabScreen('popup_before', false);
   clickAt(pos, 'hoverclick');
   await sleep(CFG.popupMs);
@@ -1078,10 +1097,31 @@ async function capturePopup(c, pos, outFile) {
       await sharp(file).jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
       console.log(`    SAVED: ${path.relative(__dirname, outFile)}`);
     }
-    clickAt(c.cancel);
-    await sleep(900);
-    if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
-      throw new Error('Pop-up did not close. Press Cancel by hand, then run setup again.');
+    if (opts.dynamicDismiss) {
+      const how = await dismissStorePopup(opened ? g : null);
+      console.log(`    [Store] closed pop-up dynamically (${how}).`);
+      if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
+        if (c.cancel) {
+          clickAt(c.cancel);
+          await sleep(800);
+        }
+        if (meanDiff(g, await peek('popup_after2')) < CFG.popupThreshold) {
+          console.log('    [Store] pop-up/view did not close yet; recovery will reset before next slide.');
+        }
+      }
+    } else if (c.cancel) {
+      clickAt(c.cancel);
+      await sleep(900);
+      if (opened && meanDiff(g, await peek('popup_after')) < CFG.popupThreshold) {
+        throw new Error('Pop-up did not close. Press Cancel by hand, then run setup again.');
+      }
+    } else if (opts.allowDismissFallback) {
+      console.log('    [Store] c.cancel missing in config.json; closing pop-up with Escape/Cancel...');
+      const how = await dismissStorePopup(opened ? g : null);
+      console.log(`    [Store] closed pop-up dynamically (${how}).`);
+      if (opened && meanDiff(g, await peek('popup_after2')) < CFG.popupThreshold) {
+        console.log('    [Store] pop-up/view did not close with Escape; recovery will reset before Detail 2.');
+      }
     }
     return opened;
   } finally {
@@ -1106,11 +1146,12 @@ async function backToPage(c, ref, label = '', storeRecovery = false) {
   if (samePage(ref, await grabScreen('back', false))) return true;
 
   // If Store stayed stuck (e.g. in-window modal blocking sidebar/Cmd+[ or pushed detail view),
-  // try Escape/Cancel, Cmd+[, and double-clicking the Store sidebar to reset to the root page.
+  // dynamically click any safe Cancel/Close button (or Escape), Cmd+[, and double-click the Store sidebar to reset.
   for (let round = 1; round <= 2; round++) {
-    console.log(`    [Store] still not on main page (round ${round}/2); pressing Escape/Cancel...`);
-    ps('dismiss');
-    await sleep(700);
+    console.log(`    [Store] still not on main page (round ${round}/2); dismissing any pop-up dynamically...`);
+    const cur = await peek(`back_cur_${round}`);
+    const how = await dismissStorePopup(cur);
+    console.log(`    [Store] dismiss result: ${how}`);
     if (samePage(ref, await grabScreen(`back_esc_${round}`, false))) return true;
 
     console.log(`    [Store] trying Back (Cmd+[)...`);
@@ -1355,7 +1396,8 @@ async function doPage(region, date, page, c, detailOnly) {
     // pop-up details (Store: slide 1 banner spot; Apple TV and MLS: slide 1 Free Trial button)
     if (page.allPopup || firstHeroPopup || trial) {
       const pos = trial ? c.trial : c.hero;
-      if (!pos || !c.cancel) {
+      const allowDismissFallback = Boolean(firstHeroPopup && page.key === 'store');
+      if (!pos || (!c.cancel && !allowDismissFallback)) {
         console.log('    Pop-up positions missing. Run setup again.');
         continue;
       }
@@ -1363,7 +1405,7 @@ async function doPage(region, date, page, c, detailOnly) {
         console.log(`    Could not find slide ${k}.`);
         continue;
       }
-      if (!(await capturePopup(c, pos, outFile))) {
+      if (!(await capturePopup(c, pos, outFile, { allowDismissFallback, dynamicDismiss: allowDismissFallback }))) {
         console.log('    Pop-up did not open.');
       }
       continue;
@@ -1386,7 +1428,27 @@ async function doPage(region, date, page, c, detailOnly) {
       scrolled = 0;
       await sleep(CFG.pageLoadMs);
 
-      if (await closeDialog()) {
+      if (hasDialog()) {
+        if (page.key === 'store') {
+          // Random Store detail opened a pop-up box: save its screenshot, then close dynamically (no fixed Cancel coords)
+          const popFile = tmpFile(`store_pop_${k}`);
+          try {
+            const { g: pg } = await captureFrame(popFile, true);
+            await sharp(popFile).jpeg({ quality: CFG.jpgQuality, chromaSubsampling: '4:4:4' }).toFile(outFile);
+            console.log(`    [Store] pop-up opened on Detail ${k}; SAVED: ${path.relative(__dirname, outFile)}`);
+            const how = await dismissStorePopup(pg);
+            console.log(`    [Store] closed pop-up dynamically (${how}).`);
+            if (hasDialog()) {
+              const how2 = await dismissStorePopup(pg);
+              console.log(`    [Store] second dismiss (${how2}).`);
+            }
+          } finally {
+            safeUnlink(popFile);
+          }
+          promo = true;
+          break;
+        }
+        await closeDialog();
         console.log('    Unexpected pop-up (Cancel pressed). Slide skipped.');
         promo = true;
         break;
